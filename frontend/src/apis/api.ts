@@ -90,19 +90,6 @@ export const updateStudent = async (studentId: number, editableStudent: any) => 
   }
 };
 
-export const deleteStudent = async (studentId: number) => {
-  try {
-    await axios.delete(`${root}/delete/students`, {
-      params: {
-        studentId: studentId,
-      },
-    });
-  } catch (error) {
-    console.error("Error deleting student:", error);
-    throw error;
-  }
-};
-
 // As per standard
 export const fetchAllStudents = async (std: string) => {
   try {

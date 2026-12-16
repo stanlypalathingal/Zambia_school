@@ -216,7 +216,7 @@ const BusManagement: React.FC = () => {
               {filteredStations.map((station) => (
                 <tr key={station.id}>
                   <td>{station.stationName}</td>
-                  <td>₹{station.price.toFixed(2)}</td>
+                  <td>K {station.price.toFixed(2)}</td>
                   <td>{station.description || "-"}</td>
                   <td className="actionButtons">
                     <button

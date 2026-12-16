@@ -16,7 +16,7 @@ import autoTable from "jspdf-autotable";
 import JSZip from "jszip";
 import DashboardSummary from "../components/DashboardSummary";
 import {
-  IndianRupee,
+  Banknote,
   GraduationCap,
   ShoppingBag,
   Utensils,
@@ -66,7 +66,13 @@ interface TransactionsSummary {
   inventoryTotal: number;
   lunchTotal: number;
   busTotal: number;
+  itemsIssuedTotal: number;
 }
+
+// yyyy-mm-dd in the computer's own time zone. toISOString() uses UTC, which made
+// "This Month" start on the last day of the previous month.
+const localDate = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 const Report = () => {
   // Helper function to check if session is selected
@@ -90,10 +96,10 @@ const Report = () => {
   const [startDate, setStartDate] = useState<string>(() => {
     const now = new Date();
     const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
-    return firstDay.toISOString().split("T")[0];
+    return localDate(firstDay);
   });
   const [endDate, setEndDate] = useState<string>(() => {
-    return new Date().toISOString().split("T")[0];
+    return localDate(new Date());
   });
   const [txnCategory, setTxnCategory] = useState<string>("All");
   const [txnClass, setTxnClass] = useState<string>("");
@@ -107,6 +113,7 @@ const Report = () => {
     inventoryTotal: 0,
     lunchTotal: 0,
     busTotal: 0,
+    itemsIssuedTotal: 0,
   });
   const [txnLoading, setTxnLoading] = useState<boolean>(false);
 
@@ -172,6 +179,7 @@ const Report = () => {
         inventoryTotal: 0,
         lunchTotal: 0,
         busTotal: 0,
+        itemsIssuedTotal: 0,
       });
     } catch (err) {
       console.error("Failed to load transactions report:", err);
@@ -190,20 +198,20 @@ const Report = () => {
     setActivePreset(preset);
     const now = new Date();
     let start = "";
-    let end = now.toISOString().split("T")[0];
+    let end = localDate(now);
 
     if (preset === "today") {
       start = end;
     } else if (preset === "week") {
       const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      start = weekAgo.toISOString().split("T")[0];
+      start = localDate(weekAgo);
     } else if (preset === "month") {
-      start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split("T")[0];
+      start = localDate(new Date(now.getFullYear(), now.getMonth(), 1));
     } else if (preset === "last_month") {
-      start = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().split("T")[0];
-      end = new Date(now.getFullYear(), now.getMonth(), 0).toISOString().split("T")[0];
+      start = localDate(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+      end = localDate(new Date(now.getFullYear(), now.getMonth(), 0));
     } else if (preset === "year") {
-      start = new Date(now.getFullYear(), 0, 1).toISOString().split("T")[0];
+      start = localDate(new Date(now.getFullYear(), 0, 1));
     } else if (preset === "all") {
       start = "";
       end = "";
@@ -229,7 +237,7 @@ const Report = () => {
       alert("No transactions to export");
       return;
     }
-    const headers = ["Reference No", "Date", "Student Name", "Roll No", "Class", "Category", "Description", "Amount (₹)", "Status"];
+    const headers = ["Reference No", "Date", "Student Name", "Roll No", "Class", "Category", "Description", "Amount (K)", "Status"];
     const rows = filteredTransactions.map(t => [
       `"${t.refNo}"`,
       `"${new Date(t.date).toLocaleDateString('en-GB')}"`,
@@ -261,7 +269,7 @@ const Report = () => {
     doc.setFontSize(16);
     doc.text("Transactions Payment History Report", doc.internal.pageSize.getWidth() / 2, 14, { align: "center" });
     doc.setFontSize(10);
-    doc.text(`Period: ${startDate || 'Start'} to ${endDate || 'Present'} | Category: ${txnCategory} | Total Paid: ₹${txnSummary.grandTotal.toFixed(2)}`, doc.internal.pageSize.getWidth() / 2, 21, { align: "center" });
+    doc.text(`Period: ${startDate || 'Start'} to ${endDate || 'Present'} | Category: ${txnCategory} | ${txnCategory === "Items Issued" ? "Value Issued" : "Total Paid"}: K ${filteredTransactions.reduce((sum, t) => sum + t.amount, 0).toFixed(2)}`, doc.internal.pageSize.getWidth() / 2, 21, { align: "center" });
 
     const columns = ["Date", "Ref No", "Student Name", "Roll", "Class", "Category", "Description", "Amount"];
     const rows = filteredTransactions.map(t => [
@@ -272,7 +280,7 @@ const Report = () => {
       t.standard,
       t.category,
       (t.title || "").substring(0, 30),
-      `₹${t.amount.toFixed(2)}`
+      `K ${t.amount.toFixed(2)}`
     ]);
 
     autoTable(doc, {
@@ -388,9 +396,9 @@ const Report = () => {
         item.studentName || "",
         item.rollNo || "",
         item.standard || "",
-        `₹${(item.totalFee || 0).toFixed(2)}`,
-        `₹${(item.totalPaid || 0).toFixed(2)}`,
-        `₹${(item.remainingFee || 0).toFixed(2)}`,
+        `K ${(item.totalFee || 0).toFixed(2)}`,
+        `K ${(item.totalPaid || 0).toFixed(2)}`,
+        `K ${(item.remainingFee || 0).toFixed(2)}`,
       ]);
     } else if (selectedTable === "Transport") {
       columns = ["Student Name", "Roll No", "Standard", "Bus Station", "Bus Price"];
@@ -399,7 +407,7 @@ const Report = () => {
         item.rollNo || "",
         item.standard || "",
         item.busStation?.stationName || "N/A",
-        `₹${(item.busPrice || 0).toFixed(2)}`,
+        `K ${(item.busPrice || 0).toFixed(2)}`,
       ]);
     } else {
       columns = tableData.length > 0 ? Object.keys(tableData[0]) : [];
@@ -445,9 +453,9 @@ const Report = () => {
       item.studentName,
       item.rollNo.toString(),
       item.standard,
-      `₹${item.totalFee.toFixed(2)}`,
-      `₹${item.paidFee.toFixed(2)}`,
-      `₹${item.remainingFee.toFixed(2)}`,
+      `K ${item.totalFee.toFixed(2)}`,
+      `K ${item.paidFee.toFixed(2)}`,
+      `K ${item.remainingFee.toFixed(2)}`,
     ]);
 
     autoTable(doc, {
@@ -663,9 +671,10 @@ const Report = () => {
               >
                 <option value="All">All Categories</option>
                 <option value="Fees">Fees (Tuition)</option>
-                <option value="Inventory">Inventory Items</option>
+                <option value="Inventory">Inventory Payments</option>
                 <option value="Lunch">Lunch Service</option>
                 <option value="Bus Transport">Bus Transport</option>
+                <option value="Items Issued">Items Issued to Students (charges)</option>
               </select>
             </div>
 
@@ -727,11 +736,11 @@ const Report = () => {
             {/* Grand Total */}
             <div className="txn-kpi-card card-total">
               <div className="txn-kpi-icon" style={{ backgroundColor: "#dcfce7" }}>
-                <IndianRupee size={24} color="#15803d" />
+                <Banknote size={24} color="#15803d" />
               </div>
               <div className="txn-kpi-info">
                 <span className="txn-kpi-title">Total Collections</span>
-                <span className="txn-kpi-value">₹{(txnSummary.grandTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-value">K {(txnSummary.grandTotal || 0).toLocaleString()}</span>
                 <span className="txn-kpi-count">{txnSummary.totalTransactions || 0} Transactions</span>
               </div>
             </div>
@@ -743,8 +752,8 @@ const Report = () => {
               </div>
               <div className="txn-kpi-info">
                 <span className="txn-kpi-title">Tuition & Fees</span>
-                <span className="txn-kpi-value">₹{(txnSummary.feesTotal || 0).toLocaleString()}</span>
-                <span className="txn-kpi-count">Fee Installments</span>
+                <span className="txn-kpi-value">K {((txnSummary.feesTotal || 0) + (txnSummary.inventoryTotal || 0)).toLocaleString()}</span>
+                <span className="txn-kpi-count">Installments, including payments for items</span>
               </div>
             </div>
 
@@ -754,9 +763,9 @@ const Report = () => {
                 <ShoppingBag size={24} color="#b45309" />
               </div>
               <div className="txn-kpi-info">
-                <span className="txn-kpi-title">Inventory Items</span>
-                <span className="txn-kpi-value">₹{(txnSummary.inventoryTotal || 0).toLocaleString()}</span>
-                <span className="txn-kpi-count">Uniforms, Books & Items</span>
+                <span className="txn-kpi-title">Items Issued (Charges)</span>
+                <span className="txn-kpi-value">K {(txnSummary.itemsIssuedTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-count">Not added to Total Collections</span>
               </div>
             </div>
 
@@ -767,7 +776,7 @@ const Report = () => {
               </div>
               <div className="txn-kpi-info">
                 <span className="txn-kpi-title">Lunch Services</span>
-                <span className="txn-kpi-value">₹{(txnSummary.lunchTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-value">K {(txnSummary.lunchTotal || 0).toLocaleString()}</span>
                 <span className="txn-kpi-count">Meal Subscriptions</span>
               </div>
             </div>
@@ -779,7 +788,7 @@ const Report = () => {
               </div>
               <div className="txn-kpi-info">
                 <span className="txn-kpi-title">Bus Transport</span>
-                <span className="txn-kpi-value">₹{(txnSummary.busTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-value">K {(txnSummary.busTotal || 0).toLocaleString()}</span>
                 <span className="txn-kpi-count">Route Subscriptions</span>
               </div>
             </div>
@@ -798,9 +807,9 @@ const Report = () => {
               <div className="table-summary-bar">
                 <span>Showing {filteredTransactions.length} of {transactions.length} Transactions</span>
                 <span>
-                  Filtered Sum:{" "}
+                  {txnCategory === "Items Issued" ? "Value issued (not money received):" : "Filtered Sum:"}{" "}
                   <strong style={{ color: "#AF1763" }}>
-                    ₹{filteredTransactions.reduce((acc, t) => acc + t.amount, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    K {filteredTransactions.reduce((acc, t) => acc + t.amount, 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                   </strong>
                 </span>
               </div>
@@ -824,7 +833,7 @@ const Report = () => {
                   <tbody>
                     {filteredTransactions.map((item, idx) => {
                       const badgeClass =
-                        item.category === "Inventory"
+                        item.category === "Inventory" || item.category === "Items Issued"
                           ? "badge-inventory"
                           : item.category === "Lunch"
                           ? "badge-lunch"
@@ -853,10 +862,10 @@ const Report = () => {
                           </td>
                           <td>{item.title}</td>
                           <td style={{ textAlign: "right", fontWeight: "700", color: "#1e293b" }}>
-                            ₹{item.amount.toFixed(2)}
+                            K {item.amount.toFixed(2)}
                           </td>
                           <td style={{ textAlign: "center" }}>
-                            <span className="badge-status-paid">Paid</span>
+                            <span className="badge-status-paid">{item.status}</span>
                           </td>
                         </tr>
                       );
@@ -991,10 +1000,10 @@ const Report = () => {
                                 <td>{item.studentName || ""}</td>
                                 <td>{item.rollNo || ""}</td>
                                 <td>{item.standard || ""}</td>
-                                <td>₹{(item.totalFee || 0).toFixed(2)}</td>
-                                <td>₹{(item.totalPaid || 0).toFixed(2)}</td>
+                                <td>K {(item.totalFee || 0).toFixed(2)}</td>
+                                <td>K {(item.totalPaid || 0).toFixed(2)}</td>
                                 <td className={(item.remainingFee || 0) > 0 ? "pending" : "paid"}>
-                                  ₹{(item.remainingFee || 0).toFixed(2)}
+                                  K {(item.remainingFee || 0).toFixed(2)}
                                 </td>
                               </>
                             ) : selectedTable === "Transport" ? (
@@ -1003,7 +1012,7 @@ const Report = () => {
                                 <td>{item.rollNo || ""}</td>
                                 <td>{item.standard || ""}</td>
                                 <td>{item.busStation?.stationName || "N/A"}</td>
-                                <td>₹{(item.busPrice || 0).toFixed(2)}</td>
+                                <td>K {(item.busPrice || 0).toFixed(2)}</td>
                               </>
                             ) : (
                               Object.values(item).map((val, colIdx) => (
@@ -1102,10 +1111,10 @@ const Report = () => {
                           <td>{item.studentName}</td>
                           <td>{item.rollNo}</td>
                           <td>{item.standard}</td>
-                          <td>₹{item.totalFee.toFixed(2)}</td>
-                          <td>₹{item.paidFee.toFixed(2)}</td>
+                          <td>K {item.totalFee.toFixed(2)}</td>
+                          <td>K {item.paidFee.toFixed(2)}</td>
                           <td className={item.remainingFee > 0 ? "pending" : "paid"}>
-                            ₹{item.remainingFee.toFixed(2)}
+                            K {item.remainingFee.toFixed(2)}
                           </td>
                         </tr>
                       ))}

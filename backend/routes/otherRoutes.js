@@ -79,6 +79,7 @@ router.get("/api/backup/list", (req, res) => {
   }
 });
 
+const { buildStandardFeeMap, calculateStudentFees } = require("../utils/feeCalculator");
 const prisma = new PrismaClient();
 //Get all student information in excel file 
 router.get('/excelstudents', async (req, res) => {
@@ -1395,7 +1396,7 @@ router.get("/dashboard/fees", async (req, res) => {
     // Fetch students in session (apply class/category filters)
     let students = await prisma.student.findMany({
       where: { session, college: req.college },
-      include: { fees: true },
+      include: { fees: true, studentInventory: true },
     });
 
     if (filterClass) {
@@ -1415,15 +1416,13 @@ router.get("/dashboard/fees", async (req, res) => {
     // Fetch standards fees map
     const standardFees = await prisma.standards.findMany({ 
       where: { college: req.college },
-      select: { std: true, totalFees: true } 
+      select: { id: true, std: true, totalFees: true } 
     });
-    const stdFeeMap = Object.fromEntries(standardFees.map(s => [s.std, s.totalFees || 0]));
+    const stdFeeMap = buildStandardFeeMap(standardFees);
 
     // Aggregate per-student totals
     const aggregated = students.map(student => {
-      const totalPaid = (student.fees || []).reduce((sum, f) => sum + (f.amount || 0), 0);
-      const totalFee = stdFeeMap[student.standard] || 0;
-      const remaining = totalFee - totalPaid;
+      const { totalFee, paidFee: totalPaid, remainingFee: remaining } = calculateStudentFees(student, stdFeeMap);
       return {
         studentId: student.id,
         studentName: student.fullName,
@@ -1534,14 +1533,16 @@ router.get("/dashboard/fees-pending", async (req, res) => {
       where: { session, college: req.college },
       include: {
         fees: true,
+        studentInventory: true,
       },
     });
 
     // Get all standards with their categories
     const standards = await prisma.standards.findMany({
       where: { college: req.college },
-      select: { std: true, category: true, totalFees: true },
+      select: { id: true, std: true, category: true, totalFees: true },
     });
+    const stdFeeMap = buildStandardFeeMap(standards);
     const stdMap = Object.fromEntries(standards.map(s => [s.std, s]));
 
     // Filter by category if provided
@@ -1555,10 +1556,8 @@ router.get("/dashboard/fees-pending", async (req, res) => {
     }
 
     const studentFeesPending = students.map(student => {
-      const stdData = stdMap[student.standard] || { totalFees: 0, category: '' };
-      const totalFee = stdData.totalFees || 0;
-      const paidFee = student.fees.reduce((sum, fee) => sum + fee.amount, 0);
-      const remainingFee = totalFee - paidFee;
+      const stdData = stdMap[student.standard] || { category: '' };
+      const { totalFee, paidFee, remainingFee } = calculateStudentFees(student, stdFeeMap);
 
       return {
         id: student.id,
@@ -1599,6 +1598,7 @@ router.get("/dashboard/backup", async (req, res) => {
       include: {
         busStation: { select: { stationName: true } },
         fees: true,
+        studentInventory: true,
         parents: true,
       },
       orderBy: { standard: 'asc' }
@@ -1644,11 +1644,12 @@ router.get("/dashboard/backup", async (req, res) => {
     });
 
     // Get fees pending data
+    const stdFeeMap = buildStandardFeeMap(
+      await prisma.standards.findMany({ where: { college: req.college } })
+    );
     const studentFeesPending = studentsData.map(student => {
       const stdData = sectionsData.find(s => s.std === student.standard);
-      const totalFee = stdData?.totalFees || 0;
-      const paidFee = student.fees.reduce((sum, fee) => sum + fee.amount, 0);
-      const remainingFee = totalFee - paidFee;
+      const { totalFee, paidFee, remainingFee } = calculateStudentFees(student, stdFeeMap);
 
       return {
         studentName: student.fullName,

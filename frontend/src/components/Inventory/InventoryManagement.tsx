@@ -340,7 +340,7 @@ const InventoryManagement: React.FC = () => {
             </div>
 
             <div style={{ marginBottom: "15px" }}>
-              <label>Price (₹) (Optional)</label>
+              <label>Price (K) (Optional)</label>
               <input
                 type="number"
                 name="price"
@@ -479,7 +479,7 @@ const InventoryManagement: React.FC = () => {
               <th style={{ padding: "12px", textAlign: "left" }}>Category</th>
               <th style={{ padding: "12px", textAlign: "left" }}>Gender</th>
               <th style={{ padding: "12px", textAlign: "left" }}>Size</th>
-              <th style={{ padding: "12px", textAlign: "center" }}>Price (₹)</th>
+              <th style={{ padding: "12px", textAlign: "center" }}>Price (K)</th>
               <th style={{ padding: "12px", textAlign: "center" }}>Quantity</th>
               <th style={{ padding: "12px", textAlign: "left" }}>
                 Description
@@ -495,7 +495,7 @@ const InventoryManagement: React.FC = () => {
                 <td style={{ padding: "12px" }}>{(item as any).gender || "-"}</td>
                 <td style={{ padding: "12px" }}>{(item as any).size || "-"}</td>
                 <td style={{ padding: "12px", textAlign: "center" }}>
-                  ₹{item.price.toFixed(2)}
+                  K {item.price.toFixed(2)}
                 </td>
                 <td style={{ padding: "12px", textAlign: "center" }}>
                   {item.quantity || "-"}

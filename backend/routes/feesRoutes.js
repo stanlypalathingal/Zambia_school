@@ -434,150 +434,93 @@ router.get("/fees/details", async (req, res) => {
     }
   });
 
-  // GET /reports/transactions - Fetch transactions between start date and end date with breakdown
+  // GET /reports/transactions - money received between two dates.
+  // Items given to students are a charge, not a payment: they are already part of the
+  // fee the student pays, so they are reported separately and never added to collections.
   router.get("/reports/transactions", async (req, res) => {
     try {
-      const { startDate, endDate, category, standard, session } = req.query;
-      const targetSession = session || req.session;
+      const { startDate, endDate, category, standard } = req.query;
       const college = req.college;
 
-      let start = null;
-      let end = null;
-      if (startDate) {
-        start = new Date(startDate);
-        start.setHours(0, 0, 0, 0);
-      }
-      if (endDate) {
-        end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-      }
+      // Payment dates are stored as plain dates, so compare them as plain dates (UTC midnight).
+      // Using local time here pulled in the previous day's payments.
+      const amountDate = {};
+      if (startDate) amountDate.gte = new Date(`${startDate}T00:00:00.000Z`);
+      if (endDate) amountDate.lte = new Date(`${endDate}T00:00:00.000Z`);
 
-      // 1. Fetch Fees Installments
-      const feeWhere = {
-        college: college,
-      };
-      if (start || end) {
-        feeWhere.amountDate = {};
-        if (start) feeWhere.amountDate.gte = start;
-        if (end) feeWhere.amountDate.lte = end;
-      }
+      // Items are stored with a time, so use the local start and end of the day.
+      const purchaseDate = {};
+      if (startDate) purchaseDate.gte = new Date(`${startDate}T00:00:00.000`);
+      if (endDate) purchaseDate.lte = new Date(`${endDate}T23:59:59.999`);
+
+      const studentFilter = { college, ...(standard ? { standard } : {}) };
 
       const feesList = await prisma.fee.findMany({
-        where: feeWhere,
-        include: {
-          student: true
-        },
-        orderBy: { amountDate: 'desc' }
+        where: { college, amountDate, student: studentFilter },
+        include: { student: true }
       });
-
-      // 2. Fetch Student Inventory Purchases
-      const invWhere = {
-        student: { college: college }
-      };
-      if (start || end) {
-        invWhere.purchaseDate = {};
-        if (start) invWhere.purchaseDate.gte = start;
-        if (end) invWhere.purchaseDate.lte = end;
-      }
-
       const inventoryList = await prisma.studentInventory.findMany({
-        where: invWhere,
-        include: {
-          inventory: true,
-          student: true
-        },
-        orderBy: { purchaseDate: 'desc' }
+        where: { purchaseDate, student: studentFilter },
+        include: { inventory: true, student: true }
       });
 
-      // 3. Process transactions
-      const transactions = [];
+      const studentInfo = (student) => ({
+        studentId: student.id,
+        studentName: student.fullName,
+        rollNo: student.rollNo,
+        standard: student.standard
+      });
+      const newestFirst = (a, b) => new Date(b.date) - new Date(a.date);
 
-      // Add fee transactions
-      feesList.forEach(f => {
-        const student = f.student;
-        if (standard && student && student.standard !== standard) return;
-
+      const payments = feesList.map((f) => {
+        const title = (f.title || "").toLowerCase();
         let cat = "Fees";
-        const titleLower = (f.title || "").toLowerCase();
-        if (titleLower.includes("lunch") || titleLower.includes("meal")) {
-          cat = "Lunch";
-        } else if (titleLower.includes("bus") || titleLower.includes("transport")) {
-          cat = "Bus Transport";
-        } else if (titleLower.includes("inventory") || titleLower.includes("uniform") || titleLower.includes("book") || titleLower.includes("jersey")) {
-          cat = "Inventory";
-        }
-
-        transactions.push({
+        if (title.includes("lunch") || title.includes("meal")) cat = "Lunch";
+        else if (title.includes("bus") || title.includes("transport")) cat = "Bus Transport";
+        else if (/inventory|uniform|book|jersey/.test(title)) cat = "Inventory";
+        return {
           id: `fee-${f.id}`,
           refNo: `TXN-FEE-${String(f.id).padStart(4, '0')}`,
-          date: f.amountDate ? f.amountDate.toISOString() : new Date().toISOString(),
-          studentId: f.studentId,
-          studentName: student ? student.fullName : "Unknown",
-          rollNo: student && student.rollNo !== null ? student.rollNo : "-",
-          standard: student ? student.standard : "-",
+          date: f.amountDate.toISOString(),
+          ...studentInfo(f.student),
           category: cat,
           title: f.title || "Fee Installment",
-          amount: parseFloat(f.amount) || 0,
+          amount: f.amount || 0,
           status: "Paid"
-        });
-      });
+        };
+      }).sort(newestFirst);
 
-      // Add inventory transactions
-      inventoryList.forEach(item => {
-        const student = item.student;
-        if (standard && student && student.standard !== standard) return;
+      const itemsIssued = inventoryList.map((item) => ({
+        id: `inv-${item.id}`,
+        refNo: `ITEM-${String(item.id).padStart(4, '0')}`,
+        date: item.purchaseDate.toISOString(),
+        ...studentInfo(item.student),
+        category: "Items Issued",
+        title: `${item.inventory ? item.inventory.itemName : "Inventory Item"} (Qty: ${item.quantityPurchased})`,
+        amount: item.totalPrice || 0,
+        status: "Charged"
+      })).sort(newestFirst);
 
-        transactions.push({
-          id: `inv-${item.id}`,
-          refNo: `TXN-INV-${String(item.id).padStart(4, '0')}`,
-          date: item.purchaseDate ? item.purchaseDate.toISOString() : new Date().toISOString(),
-          studentId: item.studentId,
-          studentName: student ? student.fullName : "Unknown",
-          rollNo: student && student.rollNo !== null ? student.rollNo : "-",
-          standard: student ? student.standard : "-",
-          category: "Inventory",
-          title: item.inventory ? `${item.inventory.itemName} (Qty: ${item.quantityPurchased})` : `Inventory Item (Qty: ${item.quantityPurchased})`,
-          amount: parseFloat(item.totalPrice) || 0,
-          status: "Paid"
-        });
-      });
+      const sum = (list) => list.reduce((total, t) => total + t.amount, 0);
+      const sumOf = (cat) => sum(payments.filter((t) => t.category === cat));
 
-      // Sort all transactions by date descending
-      transactions.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-      // Filter by category if specified
-      let filteredTransactions = transactions;
-      if (category && category.toLowerCase() !== "all") {
-        filteredTransactions = transactions.filter(t => t.category.toLowerCase() === category.toLowerCase());
-      }
-
-      // Calculate totals
-      let feesTotal = 0;
-      let inventoryTotal = 0;
-      let lunchTotal = 0;
-      let busTotal = 0;
-
-      transactions.forEach(t => {
-        if (t.category === "Fees") feesTotal += t.amount;
-        else if (t.category === "Inventory") inventoryTotal += t.amount;
-        else if (t.category === "Lunch") lunchTotal += t.amount;
-        else if (t.category === "Bus Transport") busTotal += t.amount;
-      });
-
-      const grandTotal = feesTotal + inventoryTotal + lunchTotal + busTotal;
+      let rows = payments;
+      if (category === "Items Issued") rows = itemsIssued;
+      else if (category && category.toLowerCase() !== "all") rows = payments.filter((t) => t.category === category);
 
       res.status(200).json({
         success: true,
         summary: {
-          totalTransactions: transactions.length,
-          grandTotal,
-          feesTotal,
-          inventoryTotal,
-          lunchTotal,
-          busTotal,
+          totalTransactions: payments.length,
+          grandTotal: sum(payments),
+          feesTotal: sumOf("Fees"),
+          inventoryTotal: sumOf("Inventory"),
+          lunchTotal: sumOf("Lunch"),
+          busTotal: sumOf("Bus Transport"),
+          itemsIssuedTotal: sum(itemsIssued)
         },
-        transactions: filteredTransactions,
-        filteredCount: filteredTransactions.length
+        transactions: rows,
+        filteredCount: rows.length
       });
     } catch (error) {
       console.error("Error fetching transactions report:", error);
