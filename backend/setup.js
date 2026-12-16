@@ -47,10 +47,7 @@ async function setup() {
           college: collegeName 
         } 
       },
-      update: {
-        password: adminPassword,
-        role: adminRole
-      },
+      update: {}, // keep the password the school has chosen
       create: {
         username: adminUsername,
         password: adminPassword,
