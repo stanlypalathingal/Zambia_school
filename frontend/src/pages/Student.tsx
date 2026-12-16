@@ -391,26 +391,6 @@ const Student: React.FC = () => {
     }
   };
 
-  const handleDeleteStudent = async (studentId: number, studentName?: string) => {
-    const displayName = studentName ? `student "${studentName}"` : "this student";
-    if (!window.confirm(`Are you sure you want to delete ${displayName}? This action cannot be undone.`)) {
-      return;
-    }
-    try {
-      await axios.delete(`http://${window.location.hostname}:5000/delete/students`, {
-        params: { studentId }
-      });
-      // Remove immediately from UI
-      setSearchResults(prev => prev.filter(s => s.id !== studentId));
-      alert("Student deleted successfully");
-      handleSearchStudents(searchQuery, selectedDivision);
-    } catch (err: any) {
-      console.error("Error deleting student:", err);
-      const errMsg = err.response?.data?.error || err.response?.data?.message || err.message || "Failed to delete student";
-      alert("Failed to delete student: " + errMsg);
-    }
-  };
-
   const resetForm = () => {
     setStudent({
       fullName: "",
@@ -922,12 +902,6 @@ const Student: React.FC = () => {
                           style={{ padding: '7px 16px', backgroundColor: '#eab308', color: '#000000', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 600, fontSize: '13px' }}
                         >
                           Edit Student
-                        </button>
-                        <button
-                          onClick={() => handleDeleteStudent(st.id, st.fullName)}
-                          style={{ padding: '7px 16px', backgroundColor: '#ef4444', color: '#ffffff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 600, fontSize: '13px' }}
-                        >
-                          Delete
                         </button>
                       </div>
                     </div>

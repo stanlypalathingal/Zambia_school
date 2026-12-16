@@ -18,6 +18,7 @@ const other = require("./routes/otherRoutes");
 const inventory = require("./routes/inventoryRoutes");
 const bus = require("./routes/busRoutes");
 const dashboard = require("./routes/dashboardRoutes");
+const admin = require("./routes/adminRoutes");
 
 const rag = require("./routes/ragRoutes");
 const { initBackupScheduler } = require("./utils/backupScheduler");
@@ -177,6 +178,7 @@ app.get('/setSession', (req, res) => {
 });
 
 // Use routers with appropriate paths AFTER session is set up
+app.use(admin);
 app.use(student);
 app.use(attendance);
 app.use(fees);

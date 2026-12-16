@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import axios from "axios";
 import { UserCheck, ArrowRightCircle, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
 import { getAllSessions, getAllStandards } from "../apis/api";
@@ -49,6 +49,7 @@ const PromoteStudent: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(false);
   const [students, setStudents] = useState<any[]>([]);
   const [message, setMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
+  const [conflicts, setConflicts] = useState<{ id: number; fullName: string; rollNo: number; standard: string; toStandard: string; takenBy: string }[]>([]);
   const [fetchingStats, setFetchingStats] = useState<boolean>(false);
 
   const loadDivisions = async () => {
@@ -124,6 +125,12 @@ const PromoteStudent: React.FC = () => {
     return combined;
   }, [sessions, fromSession]);
 
+  // The result appears at the top, while the Promote button is at the bottom.
+  const topRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (message) topRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [message]);
+
   const fetchSessionStudents = async (sessionToFetch?: string, standardToFetch?: string) => {
     const targetSession = sessionToFetch !== undefined ? sessionToFetch : fromSession;
     const targetStandard = standardToFetch !== undefined ? standardToFetch : fromDivision;
@@ -171,6 +178,7 @@ const PromoteStudent: React.FC = () => {
 
     setLoading(true);
     setMessage(null);
+    setConflicts([]);
     try {
       const payload: any = {
         fromSession: fromSession,
@@ -192,23 +200,18 @@ const PromoteStudent: React.FC = () => {
         { headers: headersObj }
       );
 
-      let promotedCount = 0;
-      if (response.data) {
-        let data = response.data;
-        if (typeof data === "string") {
-          try {
-            data = JSON.parse(data);
-          } catch (e) {}
-        }
-        if (Array.isArray(data)) {
-          promotedCount = data.length;
-        }
-      }
+      const { promoted = [], alreadyPromoted = [], notPassed = [], conflicts: clashes = [] } = response.data || {};
+      const parts = [`${promoted.length} student(s) promoted from ${fromScope} (${fromSession}) to ${toScope} (${targetSess}).`];
+      if (alreadyPromoted.length) parts.push(`${alreadyPromoted.length} were already promoted earlier and were left unchanged.`);
+      if (notPassed.length) parts.push(`${notPassed.length} did not pass and were not promoted.`);
 
-      setMessage({
-        type: "success",
-        text: `Promotion completed successfully! ${promotedCount > 0 ? `${promotedCount} student(s)` : 'Eligible students'} promoted from ${fromScope} (${fromSession}) to ${toScope} (${targetSess}).`
-      });
+      setConflicts(clashes);
+      setMessage({ type: clashes.length ? "error" : "success", text: parts.join(" ") });
+      if (clashes.length) {
+        // Stay on the same class so the listed students can be corrected and promoted again.
+        fetchSessionStudents(fromSession, fromDivision);
+        return;
+      }
       await loadDivisions();
       window.dispatchEvent(new Event('standardsUpdated'));
       setFromSession(targetSess);
@@ -247,7 +250,7 @@ const PromoteStudent: React.FC = () => {
       </div>
 
       {message && (
-        <div style={{
+        <div ref={topRef} style={{
           padding: "16px 20px",
           borderRadius: "12px",
           marginBottom: "24px",
@@ -260,6 +263,18 @@ const PromoteStudent: React.FC = () => {
         }}>
           {message.type === "success" ? <CheckCircle2 size={24} /> : <AlertCircle size={24} />}
           <span style={{ fontWeight: 500, fontSize: "15px" }}>{message.text}</span>
+        </div>
+      )}
+
+      {conflicts.length > 0 && (
+        <div role="alert" style={{ padding: "16px 20px", borderRadius: "12px", marginBottom: "24px", backgroundColor: "#fffbeb", border: "1px solid #fcd34d", color: "#78350f", textAlign: "left" }}>
+          <strong>{conflicts.length} student(s) were not promoted because the roll number is already used in the new class.</strong>
+          <p style={{ margin: "6px 0" }}>Change one of the two roll numbers on the Student page, then promote again. Students already promoted will not be duplicated.</p>
+          <ul style={{ margin: 0, paddingLeft: "20px" }}>
+            {conflicts.map(s => (
+              <li key={s.id}>{s.fullName}, division {s.standard}, roll {s.rollNo}: in division {s.toStandard} this number belongs to {s.takenBy}</li>
+            ))}
+          </ul>
         </div>
       )}
 

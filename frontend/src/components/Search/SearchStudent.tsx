@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { deleteStudent, searchStudent, updateStudent } from "../../apis/api";
+import { searchStudent, updateStudent } from "../../apis/api";
 import { AlignmentType, Document, ImageRun, Packer, Paragraph, TextRun } from "docx";
 import { saveAs } from "file-saver";
 import { standardList } from "../../store/store";
@@ -421,22 +421,6 @@ const SearchStudent: React.FC = () => {
     }
   };
 
-  const handleDelete = async () => {
-    try {
-      if (!searchResult?.id) {
-        alert("Please search and select a valid student to delete.");
-        return;
-      }
-      await deleteStudent(searchResult.id);
-      alert("Student deleted successfully");
-      setSearchResult(null); 
-      setEditableStudent(null); // Clear the editable student state
-    } catch (error) {
-      console.error("Error deleting student:", error);
-      alert("Failed to delete student");
-    }
-  };
-
   const handleUpdate = async () => {
     try {
       if (!editableStudent) {
@@ -483,7 +467,7 @@ const SearchStudent: React.FC = () => {
 
   return (
     <div>
-      <h2>Search, Update, Delete Students</h2>
+      <h2>Search and Update Students</h2>
       <div>
         <label>Name/Roll No.</label>
         <input
@@ -635,7 +619,6 @@ const SearchStudent: React.FC = () => {
                 
           </div>
           <button style={{margin:"2px"}} onClick={generateWordDocument}>Download as Word</button>
-          <button style={{margin:"2px"}} onClick={handleDelete}>Delete Student</button>
         </div>
       )}
 

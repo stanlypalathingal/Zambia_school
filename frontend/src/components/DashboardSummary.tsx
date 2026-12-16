@@ -24,7 +24,7 @@ import {
 } from "recharts";
 import {
   Users,
-  IndianRupee,
+  Banknote,
   Bus,
   Package,
   UserCheck,
@@ -219,15 +219,15 @@ const DashboardSummary = () => {
           bgColor="bg-blue-100"
         />
         <StatCard
-          icon={<IndianRupee size={24} className="text-emerald-600" />}
+          icon={<Banknote size={24} className="text-emerald-600" />}
           title="Fees Collected"
-          value={`₹ ${overview?.totalFeesCollected?.toLocaleString() || 0}`}
+          value={`K ${overview?.totalFeesCollected?.toLocaleString() || 0}`}
           bgColor="bg-emerald-100"
         />
         <StatCard
-          icon={<IndianRupee size={24} className="text-red-600" />}
+          icon={<Banknote size={24} className="text-red-600" />}
           title="Pending Fees"
-          value={`₹ ${overview?.pendingFees?.toLocaleString() || 0}`}
+          value={`K ${overview?.pendingFees?.toLocaleString() || 0}`}
           bgColor="bg-red-100"
         />
 

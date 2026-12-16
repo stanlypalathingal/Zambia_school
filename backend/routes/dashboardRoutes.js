@@ -2,6 +2,7 @@ const express = require("express");
 const { PrismaClient } = require("@prisma/client");
 const router = express.Router();
 const prisma = new PrismaClient();
+const { buildStandardFeeMap, calculateStudentFees } = require("../utils/feeCalculator");
 
 // GET /api/dashboard/summary
 router.get("/dashboard/summary", async (req, res) => {
@@ -11,7 +12,7 @@ router.get("/dashboard/summary", async (req, res) => {
     // Students
     const studentData = await prisma.student.findMany({
       where: { session: session, college: req.college },
-      include: { fees: true }
+      include: { fees: true, studentInventory: true }
     });
     const totalStudents = studentData.length;
 
@@ -38,21 +39,13 @@ router.get("/dashboard/summary", async (req, res) => {
       });
     });
 
-    // Approximate pending fees (Requires linking standards to students if standards has totalFee)
+    // Pending fees, worked out the same way as on the Fees page
     let pendingFees = 0;
     const standards = await prisma.standards.findMany({ where: { college: req.college } });
-    const stdFeeMap = {};
-    standards.forEach(s => {
-      stdFeeMap[s.std] = s.totalFees || 0;
-    });
+    const stdFeeMap = buildStandardFeeMap(standards);
 
     studentData.forEach(student => {
-       const stdTotal = stdFeeMap[student.standard] || 0;
-       let paid = 0;
-       student.fees.forEach(fee => { paid += fee.amount; });
-       if (stdTotal > paid) {
-           pendingFees += (stdTotal - paid);
-       }
+       pendingFees += calculateStudentFees(student, stdFeeMap).remainingFee;
     });
 
     // Bus stations

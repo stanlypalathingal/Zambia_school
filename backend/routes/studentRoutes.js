@@ -2,7 +2,10 @@ const express = require("express");
 const { PrismaClient } = require("@prisma/client");
 const router = express.Router();
 const prisma = new PrismaClient();
+const path = require("path");
 const { findMatchingStandard } = require("../utils/standardMatcher");
+const { requireAdmin } = require("../utils/adminAuth");
+const { performBackup } = require("../utils/backupScheduler");
 
 
 function jsonBigIntReplacer(key, value) {
@@ -12,40 +15,20 @@ function jsonBigIntReplacer(key, value) {
     return value;
 }
 
-// Delete Function
-const deleteStudent = async (studentId) => {
-    try {
-        const id = parseInt(studentId);
-        // Fetch student details in case hostel records need to be cleaned
-        const student = await prisma.student.findUnique({ where: { id } });
-
-        // Delete all related records to satisfy foreign key constraints
-        await prisma.parent.deleteMany({ where: { studentId: id } });
-        await prisma.fee.deleteMany({ where: { studentId: id } });
-        await prisma.attendance.deleteMany({ where: { studentId: id } });
-        await prisma.marks.deleteMany({ where: { studentId: id } });
-        await prisma.studentInventory.deleteMany({ where: { studentId: id } });
-
-        if (student) {
-            await prisma.hostel.deleteMany({
-                where: {
-                    rollNo: student.rollNo,
-                    standard: student.standard,
-                    college: student.college
-                }
-            });
-        }
-
-        await prisma.student.delete({ where: { id } });
-
-        return {
-            success: true,
-            message: "Student and related records deleted successfully",
-        };
-    } catch (error) {
-        console.error("Error deleting student:", error);
-        throw new Error("Failed to delete student");
-    }
+// Removes a student and every linked record. All or nothing.
+const deleteStudent = (student) => {
+    const where = { studentId: student.id };
+    return prisma.$transaction([
+        prisma.parent.deleteMany({ where }),
+        prisma.fee.deleteMany({ where }),
+        prisma.attendance.deleteMany({ where }),
+        prisma.marks.deleteMany({ where }),
+        prisma.studentInventory.deleteMany({ where }),
+        prisma.hostel.deleteMany({
+            where: { rollNo: student.rollNo, standard: student.standard, college: student.college }
+        }),
+        prisma.student.delete({ where: { id: student.id } })
+    ]);
 };
 
 // Create Student
@@ -341,14 +324,28 @@ router.post("/students", async (req, res) => {
     }
 });
 
-// Delete Student
-router.delete("/delete/students", async (req, res) => {
-    const { studentId } = req.query;
+// Delete Student - only for the separate administrator login (/admin).
+// A full database backup is taken first; without it nothing is deleted.
+router.delete("/delete/students", requireAdmin, async (req, res) => {
+    const id = parseInt(req.query.studentId);
+    if (isNaN(id)) return res.status(400).json({ error: "Invalid student" });
+
     try {
-        await deleteStudent(parseInt(studentId));
-        res.status(200).send({ message: "Student deleted successfully" });
+        const student = await prisma.student.findFirst({ where: { id, college: req.college } });
+        if (!student) return res.status(404).json({ error: "Student not found" });
+
+        let backupFile;
+        try {
+            backupFile = await performBackup();
+        } catch (backupError) {
+            return res.status(500).json({ error: "Backup failed, so the student was not deleted." });
+        }
+
+        await deleteStudent(student);
+        res.status(200).json({ message: "Student deleted successfully", backup: path.basename(backupFile) });
     } catch (error) {
-        res.status(500).send({ error: "Failed to delete student" });
+        console.error("Error deleting student:", error);
+        res.status(500).json({ error: "Failed to delete student" });
     }
 });
 

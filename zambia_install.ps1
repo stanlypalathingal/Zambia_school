@@ -1,42 +1,326 @@
 # =========================================================
-# School ERP Automated Turnkey Installer & System Setup
+# School ERP - installer and updater in one file
+#
+# New computer      : installs everything (needs internet once).
+# ERP already there : takes a backup, replaces the program files and
+#                     restarts the ERP. No internet needed. Student data,
+#                     photos, users and passwords are not touched.
+#
+# To make the single file for a school computer, run build_installer.ps1.
 # =========================================================
+param(
+    [string]$InstallPath = "C:\school_erp\newzambia",
+    [switch]$NewInstall
+)
 
 $ErrorActionPreference = "Continue"
 
+function Wait-BeforeExit {
+    Write-Host ""
+    try { Read-Host "Press Enter to exit" | Out-Null } catch {}
+}
+
+# Shows the reason and keeps the window open, so the message can be read.
+function Stop-Setup([string]$Reason) {
+    Write-Host ""
+    Write-Host "[STOPPED] $Reason" -ForegroundColor Red
+    Wait-BeforeExit
+    exit 1
+}
+
 Write-Host ""
 Write-Host "============================================="
-Write-Host "      School ERP Turnkey System Setup"
+Write-Host "      School ERP Setup and Update"
 Write-Host "============================================="
 Write-Host ""
 
 # ---------------------------------------------------------
-# AUTO-ELEVATION CHECK (ADMINISTRATOR PRIVILEGES)
+# ADMINISTRATOR PRIVILEGES
 # ---------------------------------------------------------
-$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
-$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Test-IsAdmin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+$isAdmin = Test-IsAdmin
 
 if (-not $isAdmin) {
-    Write-Host "[!] Administrator privileges are recommended to install system services." -ForegroundColor Yellow
-    Write-Host "[!] Attempting Administrator elevation..." -ForegroundColor Yellow
+    Write-Host "[!] Asking for Administrator rights..." -ForegroundColor Yellow
     try {
-        Start-Process powershell -Verb RunAs -ArgumentList "-ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        $relaunch = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -InstallPath `"$InstallPath`""
+        if ($NewInstall) { $relaunch += " -NewInstall" }
+        Start-Process powershell -Verb RunAs -ArgumentList $relaunch -ErrorAction Stop
         exit
     } catch {
-        Write-Host "[WARN] Auto-elevation could not be launched ($($_.Exception.Message))." -ForegroundColor Yellow
-        Write-Host "[INFO] Continuing setup in current user context..." -ForegroundColor Cyan
+        Write-Host "[WARN] Administrator rights were not given. Continuing without them..." -ForegroundColor Yellow
     }
 }
 
 # =========================================================
-# CONFIGURATION
+# PROGRAM FILES (filled in by build_installer.ps1)
+# =========================================================
+$payloadVersion = "source"
+$payload = @'
+'@
+
+# Puts the new program files in $Destination.
+function Expand-ProgramFiles([string]$Destination) {
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    if ($payload.Trim()) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipPath = Join-Path $Destination "_program.zip"
+        [IO.File]::WriteAllBytes($zipPath, [Convert]::FromBase64String($payload))
+        Expand-Archive -Path $zipPath -DestinationPath $Destination -Force -ErrorAction Stop
+        Remove-Item $zipPath -Force
+    } else {
+        throw "This file does not contain the program. Run build_installer.ps1 and use the file it creates."
+    }
+    if (-not (Test-Path (Join-Path $Destination "backend\server.js"))) { throw "The program files could not be unpacked." }
+}
+
+# =========================================================
+# UPDATE OF AN EXISTING ERP
+# =========================================================
+function Test-ErpInstalled([string]$Folder) {
+    foreach ($item in "backend\server.js", "backend\.env", "backend\node_modules", "frontend\node_modules") {
+        if (-not (Test-Path (Join-Path $Folder $item))) { return $false }
+    }
+    return $true
+}
+
+function Get-DatabaseSettings([string]$EnvFile) {
+    $text = Get-Content $EnvFile -Raw
+    if ($text -notmatch 'DATABASE_URL\s*=\s*"?postgres(?:ql)?://([^:]+):([^@]+)@([^:/]+):(\d+)/([^?"\s]+)') {
+        throw "The database address in $EnvFile could not be read. Nothing was changed."
+    }
+    return @{
+        User = $Matches[1]; Password = [Uri]::UnescapeDataString($Matches[2])
+        Server = $Matches[3]; Port = $Matches[4]; Name = $Matches[5]
+    }
+}
+
+function Find-PgDump {
+    $hit = Get-ChildItem "C:\Program Files\PostgreSQL\*\bin\pg_dump.exe" -ErrorAction SilentlyContinue |
+        Sort-Object { ($_.Directory.Parent.Name -as [double]) } -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    $cmd = Get-Command pg_dump -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Backup-Database($Db, [string]$File) {
+    $ErrorActionPreference = "Continue"   # pg_dump is judged by its result
+    $pgDump = Find-PgDump
+    if (-not $pgDump) { throw "pg_dump was not found, so no backup could be taken. Nothing was changed." }
+    $env:PGPASSWORD = $Db.Password
+    & $pgDump -w -h $Db.Server -p $Db.Port -U $Db.User -d $Db.Name -f $File
+    $code = $LASTEXITCODE
+    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+    $complete = (Test-Path $File) -and (Select-String -Path $File -Pattern "PostgreSQL database dump complete" -Quiet)
+    if ($code -ne 0 -or -not $complete) { throw "The database backup failed. Nothing was changed." }
+}
+
+# Every node process that belongs to this ERP. nodemon and vite carry the folder in their
+# command line; the server itself is found by its port.
+function Get-ErpProcessId([string]$Folder) {
+    $ids = @()
+    $ids += Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($Folder.ToLower() + "\") } |
+        ForEach-Object { $_.ProcessId }
+    foreach ($port in 5000, 5173) {
+        $ids += Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue } |
+            Where-Object { $_.ProcessName -eq "node" } | ForEach-Object { $_.Id }
+    }
+    return @($ids | Select-Object -Unique)
+}
+
+function Stop-Erp([string]$Folder) {
+    for ($i = 0; $i -lt 10; $i++) {
+        $ids = @(Get-ErpProcessId $Folder)
+        if ($ids.Count -eq 0) { return }
+        foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 1
+    }
+    throw "The running ERP could not be stopped. Restart the computer and run this file again."
+}
+
+function Start-Erp([string]$Folder) {
+    $launcher = Join-Path (Split-Path -Parent $Folder) "Start_School_ERP.vbs"
+    if (Test-Path $launcher) {
+        # Through explorer, so the ERP runs as the normal user and not as Administrator.
+        Start-Process explorer.exe -ArgumentList "`"$launcher`""
+    } else {
+        Start-Process cmd.exe -ArgumentList "/c npm start" -WorkingDirectory (Join-Path $Folder "backend") -WindowStyle Hidden
+        Start-Process cmd.exe -ArgumentList "/c npm run dev" -WorkingDirectory (Join-Path $Folder "frontend") -WindowStyle Hidden
+    }
+}
+
+function Test-Page([string]$Url, [int]$Seconds) {
+    $end = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $end) {
+        try {
+            $page = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+            if ($page.StatusCode -eq 200) { return $page.Content }
+        } catch {}
+        Start-Sleep -Seconds 2
+    }
+    return $null
+}
+
+function Get-PlainText([string]$File) {
+    if (-not (Test-Path $File)) { return "" }
+    return ([IO.File]::ReadAllText($File) -replace "`r", "").Trim()
+}
+
+function Get-MissingPackages([string]$Folder) {
+    $package = Get-Content (Join-Path $Folder "package.json") -Raw | ConvertFrom-Json
+    $names = @()
+    foreach ($group in "dependencies", "devDependencies") {
+        if ($package.$group) { $names += $package.$group.PSObject.Properties.Name }
+    }
+    return @($names | Where-Object { -not (Test-Path (Join-Path $Folder "node_modules\$_")) })
+}
+
+# Runs npm or node, shows its output and returns the exit code. Their notes on the
+# error stream must not count as a failure.
+function Invoke-Tool([scriptblock]$Command) {
+    $ErrorActionPreference = "Continue"
+    & $Command | Out-Host
+    return $LASTEXITCODE
+}
+
+function Restore-ProgramFiles([string]$Folder, [string]$OldCode, $Added) {
+    Get-ChildItem $OldCode -Recurse -File -Force | ForEach-Object {
+        $relative = $_.FullName.Substring($OldCode.Length).TrimStart("\", "/")
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Folder $relative) -Force -ErrorAction Stop
+    }
+    foreach ($file in $Added) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+function Update-Erp([string]$Folder) {
+    $ErrorActionPreference = "Stop"   # any unexpected error stops the update
+    $Folder = (Resolve-Path $Folder).Path.TrimEnd("\", "/")
+    $backupFolder = Join-Path (Split-Path -Parent $Folder) ("update_backups\" + (Get-Date -Format "yyyy-MM-dd_HHmmss"))
+    $oldCode = Join-Path $backupFolder "old_program"
+    $staging = Join-Path $backupFolder "new_program"
+    New-Item -ItemType Directory -Path $oldCode -Force | Out-Null
+    $oldCode = (Resolve-Path $oldCode).Path
+
+    Write-Host "School ERP found in $Folder" -ForegroundColor Green
+    Write-Host "Updating to version $payloadVersion. Please do not close this window."
+    Write-Host ""
+
+    Write-Host "[1/5] Backing up the database..." -ForegroundColor Cyan
+    Backup-Database (Get-DatabaseSettings (Join-Path $Folder "backend\.env")) (Join-Path $backupFolder "database.sql")
+    Write-Host "[OK] Backup saved in $backupFolder" -ForegroundColor Green
+
+    Write-Host "[2/5] Unpacking the new program..." -ForegroundColor Cyan
+    Expand-ProgramFiles $staging
+    $staging = (Resolve-Path $staging).Path
+
+    Write-Host "[3/5] Stopping the ERP..." -ForegroundColor Cyan
+    Stop-Erp $Folder
+
+    $added = New-Object System.Collections.ArrayList
+    try {
+        Write-Host "[4/5] Replacing the program files..." -ForegroundColor Cyan
+        $schemaFile = Join-Path $Folder "backend\prisma\schema.prisma"
+        $oldSchema = Get-PlainText $schemaFile
+
+        foreach ($file in Get-ChildItem $staging -Recurse -File -Force) {
+            $relative = $file.FullName.Substring($staging.Length).TrimStart("\", "/")
+            $target = Join-Path $Folder $relative
+            if (Test-Path -LiteralPath $target) {
+                $saved = Join-Path $oldCode $relative
+                New-Item -ItemType Directory -Path (Split-Path -Parent $saved) -Force | Out-Null
+                Copy-Item -LiteralPath $target -Destination $saved -Force -ErrorAction Stop
+            } else {
+                New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+                [void]$added.Add($target)
+            }
+            Copy-Item -LiteralPath $file.FullName -Destination $target -Force -ErrorAction Stop
+        }
+
+        # Only when a later version really needs it: new packages (internet) or database changes.
+        foreach ($part in "backend", "frontend") {
+            $partFolder = Join-Path $Folder $part
+            $missing = @(Get-MissingPackages $partFolder)
+            if ($missing.Count -gt 0) {
+                Write-Host "New packages are needed, so internet is required: $($missing -join ', ')" -ForegroundColor Yellow
+                Push-Location $partFolder
+                $code = Invoke-Tool { npm install }
+                Pop-Location
+                if ($code -ne 0) { throw "The new packages could not be downloaded." }
+            }
+        }
+        if ((Get-PlainText $schemaFile) -ne $oldSchema) {
+            Write-Host "Updating the database structure..." -ForegroundColor Yellow
+            Push-Location (Join-Path $Folder "backend")
+            $code = Invoke-Tool { node node_modules/prisma/build/index.js generate }
+            if ($code -eq 0) { $code = Invoke-Tool { node node_modules/prisma/build/index.js db push --skip-generate } }
+            Pop-Location
+            if ($code -ne 0) { throw "The database structure could not be updated." }
+        }
+
+        Write-Host "[5/5] Starting the ERP and checking it (up to two minutes)..." -ForegroundColor Cyan
+        Start-Erp $Folder
+        $status = Test-Page "http://127.0.0.1:5000/admin-auth/status" 120
+        if (-not $status) { throw "The new version did not start." }
+        if (-not (Test-Page "http://127.0.0.1:5173/" 60)) { throw "The new screens did not start." }
+    } catch {
+        $reason = $_.Exception.Message
+        Write-Host "[!] $reason Putting the old version back..." -ForegroundColor Yellow
+        try {
+            Stop-Erp $Folder
+            Restore-ProgramFiles $Folder $oldCode $added
+            Start-Erp $Folder
+        } catch {
+            throw "$reason The old version could not be put back automatically: $($_.Exception.Message) The old files and the database backup are in $backupFolder"
+        }
+        throw "$reason The old version was put back and no data was lost. Details are in $backupFolder"
+    }
+
+    Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host ""
+    Write-Host "=============================================" -ForegroundColor Green
+    Write-Host "       UPDATE COMPLETED SUCCESSFULLY" -ForegroundColor Green
+    Write-Host "=============================================" -ForegroundColor Green
+    Write-Host "Backup of the database and the old program: $backupFolder"
+    if ($status -match '"configured":\s*false') {
+        Write-Host ""
+        Write-Host "IMPORTANT: choose the administrator name and password now, at" -ForegroundColor Yellow
+        Write-Host "           http://localhost:5173/admin" -ForegroundColor Yellow
+        Start-Process explorer.exe -ArgumentList "http://localhost:5173/admin"
+    }
+}
+
+# =========================================================
+# DECIDE: UPDATE OR NEW INSTALLATION
+# =========================================================
+while (-not $NewInstall -and -not (Test-ErpInstalled $InstallPath)) {
+    Write-Host "No complete School ERP was found in $InstallPath" -ForegroundColor Yellow
+    Write-Host "  - New computer: type NEW"
+    Write-Host "  - ERP is in another folder: type that folder (it contains 'backend' and 'frontend')"
+    $answer = "$(Read-Host 'Your choice')".Trim().Trim('"')
+    if ($answer -eq "NEW") { $NewInstall = $true }
+    elseif ($answer) { $InstallPath = $answer.TrimEnd("\") }
+    else { Stop-Setup "Nothing was chosen. Nothing was changed." }
+    Write-Host ""
+}
+
+if (-not $NewInstall) {
+    try { Update-Erp $InstallPath } catch { Stop-Setup $_.Exception.Message }
+    Wait-BeforeExit
+    exit 0
+}
+
+# =========================================================
+# NEW INSTALLATION - CONFIGURATION
 # =========================================================
 
-$repoUrl = "https://github.com/Divyanshbharbat/newzambia.git"
-
-$baseFolder = "C:\school_erp"
-$repoFolder = "C:\school_erp\newzambia"
+$repoFolder = $InstallPath.TrimEnd("\")
+$baseFolder = Split-Path -Parent $repoFolder
 
 $frontendFolder = "$repoFolder\frontend"
 $backendFolder = "$repoFolder\backend"
@@ -72,71 +356,19 @@ if (-not (Test-Path $baseFolder)) {
 Write-Host ""
 
 # =========================================================
-# STEP 2 - CHECK & INSTALL GIT
+# STEP 2 - COPY THE PROGRAM FILES
 # =========================================================
 
-Write-Host "[2] Checking Git..." -ForegroundColor Cyan
-Refresh-EnvironmentPath
-
-if (Get-Command git -ErrorAction SilentlyContinue) {
-    $gitVersion = git --version
-    Write-Host "[OK] Git is already installed ($gitVersion)." -ForegroundColor Green
-} else {
-    Write-Host "[!] Git is missing. Installing Git..." -ForegroundColor Yellow
-    $gitInstalled = $false
-
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        Write-Host "Attempting installation via winget..."
-        winget install --id Git.Git --exact --source winget --accept-source-agreements --accept-package-agreements --silent
-        if ($LASTEXITCODE -eq 0) { $gitInstalled = $true }
-    }
-
-    if (-not $gitInstalled) {
-        Write-Host "Downloading Git standalone installer..." -ForegroundColor Yellow
-        $gitSetupPath = "$env:TEMP\git_setup.exe"
-        $gitUrl = "https://github.com/git-for-windows/git/releases/download/v2.44.0.windows.1/Git-2.44.0-64-bit.exe"
-        try {
-            Invoke-WebRequest -Uri $gitUrl -OutFile $gitSetupPath -UseBasicParsing
-            Start-Process -FilePath $gitSetupPath -ArgumentList "/VERYSILENT /NORESTART /NOCANCEL /SP-" -Wait
-            $gitInstalled = $true
-        } catch {
-            Write-Host "[WARN] Direct Git download failed: $_" -ForegroundColor Yellow
-        }
-    }
-
-    Refresh-EnvironmentPath
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        Write-Host "[OK] Git installed successfully." -ForegroundColor Green
-    } else {
-        Write-Host "[WARN] Git installation could not be verified automatically. Please verify PATH." -ForegroundColor Yellow
-    }
-}
+Write-Host "[2] Copying the program files to $repoFolder..." -ForegroundColor Cyan
+try { Expand-ProgramFiles $repoFolder } catch { Stop-Setup $_.Exception.Message }
+Write-Host "[OK] Program files copied (version $payloadVersion)." -ForegroundColor Green
 Write-Host ""
 
 # =========================================================
-# STEP 3 - CLONE / VERIFY REPOSITORY
+# STEP 3 - CHECK & INSTALL NODE.JS
 # =========================================================
 
-Write-Host "[3] Verifying / Cloning Repository..." -ForegroundColor Cyan
-if (Test-Path $repoFolder) {
-    Write-Host "[OK] Repository directory already present: $repoFolder" -ForegroundColor Green
-} else {
-    Write-Host "Cloning project repository from $repoUrl..." -ForegroundColor Yellow
-    Set-Location $baseFolder
-    git clone $repoUrl
-    if (Test-Path $repoFolder) {
-        Write-Host "[OK] Repository cloned successfully into $repoFolder" -ForegroundColor Green
-    } else {
-        throw "Failed to clone repository from $repoUrl."
-    }
-}
-Write-Host ""
-
-# =========================================================
-# STEP 4 - CHECK & INSTALL NODE.JS
-# =========================================================
-
-Write-Host "[4] Checking Node.js..." -ForegroundColor Cyan
+Write-Host "[3] Checking Node.js..." -ForegroundColor Cyan
 Refresh-EnvironmentPath
 
 if (Get-Command node -ErrorAction SilentlyContinue) {
@@ -175,10 +407,10 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 Write-Host ""
 
 # =========================================================
-# STEP 5 - CHECK & INSTALL VISUAL STUDIO CODE
+# STEP 4 - CHECK & INSTALL VISUAL STUDIO CODE
 # =========================================================
 
-Write-Host "[5] Checking Visual Studio Code..." -ForegroundColor Cyan
+Write-Host "[4] Checking Visual Studio Code..." -ForegroundColor Cyan
 if ((Get-Command code -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\Microsoft VS Code")) {
     Write-Host "[OK] Visual Studio Code is already installed." -ForegroundColor Green
 } else {
@@ -201,10 +433,10 @@ Write-Host ""
 
 
 # =========================================================
-# STEP 6 - CHECK & INSTALL POSTGRESQL
+# STEP 5 - CHECK & INSTALL POSTGRESQL
 # =========================================================
 
-Write-Host "[6] Checking PostgreSQL Database Server..." -ForegroundColor Cyan
+Write-Host "[5] Checking PostgreSQL Database Server..." -ForegroundColor Cyan
 Refresh-EnvironmentPath
  
 # Windows PowerShell 5.1 can default to old TLS; force TLS 1.2 so downloads work.
@@ -299,10 +531,10 @@ if ($psqlCmd) {
 Write-Host ""
 
 # =========================================================
-# STEP 7 - CHECK & INSTALL PGADMIN 4
+# STEP 6 - CHECK & INSTALL PGADMIN 4
 # =========================================================
 
-Write-Host "[7] Checking pgAdmin 4..." -ForegroundColor Cyan
+Write-Host "[6] Checking pgAdmin 4..." -ForegroundColor Cyan
 if ((Get-Command pgadmin4 -ErrorAction SilentlyContinue) -or (Test-Path "C:\Program Files\pgAdmin 4") -or (Test-Path "C:\Program Files (x86)\pgAdmin 4")) {
     Write-Host "[OK] pgAdmin 4 is already installed." -ForegroundColor Green
 } else {
@@ -332,10 +564,10 @@ if ((Get-Command pgadmin4 -ErrorAction SilentlyContinue) -or (Test-Path "C:\Prog
 Write-Host ""
 
 # =========================================================
-# STEP 8 - CONFIGURE POSTGRESQL & DATABASE CREDENTIALS
+# STEP 7 - CONFIGURE POSTGRESQL & DATABASE CREDENTIALS
 # =========================================================
 
-Write-Host "[8] Configuring PostgreSQL User 'postgres' Password to '$databasePassword'..." -ForegroundColor Cyan
+Write-Host "[7] Configuring PostgreSQL User 'postgres' Password to '$databasePassword'..." -ForegroundColor Cyan
 
 if ($psqlCmd) {
     $portsToCheck = @(5432, 5433)
@@ -433,10 +665,10 @@ try {
 } catch {}
 
 # =========================================================
-# STEP 9 - CREATE BACKEND .ENV FILE
+# STEP 8 - CREATE BACKEND .ENV FILE
 # =========================================================
 
-Write-Host "[9] Creating backend .env configuration..." -ForegroundColor Cyan
+Write-Host "[8] Creating backend .env configuration..." -ForegroundColor Cyan
 
 $envFile = "$backendFolder\.env"
 $encodedPassword = [System.Uri]::EscapeDataString($databasePassword)
@@ -469,10 +701,10 @@ if (Test-Path $gitignoreFile) {
 Write-Host ""
 
 # =========================================================
-# STEP 10 - INSTALL FRONTEND DEPENDENCIES
+# STEP 9 - INSTALL FRONTEND DEPENDENCIES
 # =========================================================
 
-Write-Host "[10] Installing FRONTEND npm dependencies..." -ForegroundColor Cyan
+Write-Host "[9] Installing FRONTEND npm dependencies..." -ForegroundColor Cyan
 if (Test-Path $frontendFolder) {
     Set-Location $frontendFolder
     npm install
@@ -487,10 +719,10 @@ if (Test-Path $frontendFolder) {
 Write-Host ""
 
 # =========================================================
-# STEP 11 - INSTALL BACKEND DEPENDENCIES & GENERATE PRISMA
+# STEP 10 - INSTALL BACKEND DEPENDENCIES & GENERATE PRISMA
 # =========================================================
 
-Write-Host "[11] Installing BACKEND npm dependencies & Generating Prisma..." -ForegroundColor Cyan
+Write-Host "[10] Installing BACKEND npm dependencies & Generating Prisma..." -ForegroundColor Cyan
 if (Test-Path $backendFolder) {
     Set-Location $backendFolder
     npm install
@@ -524,19 +756,19 @@ if (Test-Path $backendFolder) {
 Write-Host ""
 
 # =========================================================
-# STEP 12 - INSTALL ROOT DEPENDENCIES
+# STEP 11 - INSTALL ROOT DEPENDENCIES
 # =========================================================
 
-Write-Host "[12] Installing ROOT npm dependencies..." -ForegroundColor Cyan
+Write-Host "[11] Installing ROOT npm dependencies..." -ForegroundColor Cyan
 Set-Location $repoFolder
 npm install
 Write-Host ""
 
 # =========================================================
-# STEP 13 - CONFIGURE AUTOMATED VBS STARTUP LAUNCHER
+# STEP 12 - CONFIGURE AUTOMATED VBS STARTUP LAUNCHER
 # =========================================================
 
-Write-Host "[13] Configuring Automated VBS Startup Launcher (Shell Startup)..." -ForegroundColor Cyan
+Write-Host "[12] Configuring Automated VBS Startup Launcher (Shell Startup)..." -ForegroundColor Cyan
 
 # Clean up legacy Desktop batch file if it exists
 $desktopPath = [Environment]::GetFolderPath("Desktop")
@@ -705,10 +937,10 @@ Write-Host "[OK] VBScript stop helper created: $stopVbs" -ForegroundColor Green
 Write-Host ""
 
 # =========================================================
-# STEP 14 - CONFIGURE AUTOMATED WEEKLY BACKUP & 2-MONTH RETENTION
+# STEP 13 - CONFIGURE AUTOMATED WEEKLY BACKUP & 2-MONTH RETENTION
 # =========================================================
 
-Write-Host "[14] Configuring Automated Weekly Database Backup & 60-Day Retention..." -ForegroundColor Cyan
+Write-Host "[13] Configuring Automated Weekly Database Backup & 60-Day Retention..." -ForegroundColor Cyan
 
 $backupJobScript = "$baseFolder\backup_job.ps1"
 
@@ -864,8 +1096,11 @@ Write-Host "  - Password:  $databasePassword"
 Write-Host ""
 Write-Host "Default ERP Admin Login:" -ForegroundColor Yellow
 Write-Host "  - Username:  admin"
-Write-Host "  - Password:  adminpassword"
+Write-Host "  - Password:  adminpassword (unless you changed it earlier)"
 Write-Host "  - College:   svpcet"
+Write-Host ""
+Write-Host "Administrator page (choose its name and password on first use):" -ForegroundColor Yellow
+Write-Host "  - http://localhost:5173/admin"
 Write-Host ""
 Write-Host "Automated System Startup & Backup Details:" -ForegroundColor Cyan
 Write-Host "  - Target Launcher:  $vbsLauncher"

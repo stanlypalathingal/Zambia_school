@@ -403,6 +403,20 @@ router.get("/promotion/students", async (req, res) => {
   }
 });
 
+// Is `candidate` (found in the target session under the same roll number) the same person?
+function isSameStudent(student, candidate, sameClass) {
+  const clean = (v) => String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (clean(student.fullName) !== clean(candidate.fullName)) return false;
+
+  if (student.dateOfBirth && candidate.dateOfBirth) {
+    return student.dateOfBirth.getTime() === candidate.dateOfBirth.getTime();
+  }
+  if (sameClass) return true;
+  // No date of birth to compare and a different class: the father's name must match too.
+  const father = clean(student.parents?.[0]?.fatherName);
+  return !!father && father === clean(candidate.parents?.[0]?.fatherName);
+}
+
 router.post("/promotion", async (req, res) => {
   const session = req.body.fromSession || req.headers['x-session'] || req.query.session || req.body.session || req.session;
   const targetSession = req.body.toSession || req.headers['x-to-session'] || req.query.toSession;
@@ -485,120 +499,136 @@ router.post("/promotion", async (req, res) => {
       return res.status(400).json({ error: `No students found in ${standardFilter ? `Division ${standardFilter}` : 'the selected division'} for session ${session}.` });
     }
 
-    const promotedStudents = await Promise.all(
-      studentData.map(async (oldStudent) => {
-        let passed = oldStudent.status === "Passed";
-        if (oldStudent.status === "None" || !oldStudent.status) {
-          if (oldStudent.marks && oldStudent.marks.length > 0) {
-            let sum = 0;
-            oldStudent.marks.forEach(m => {
-              sum += (m.percentage || (m.totalMarks > 0 ? (m.obtainedMarks / m.totalMarks) * 100 : 0));
-            });
-            const avg = sum / oldStudent.marks.length;
-            passed = avg >= 40;
-          } else {
-            passed = true; // Default active students to pass
-          }
-        }
+    const college = collegeClause || 'svpcet';
+    const promoted = [];
+    const alreadyPromoted = [];
+    const notPassed = [];
+    const conflicts = [];
+    const brief = (s) => ({ id: s.id, fullName: s.fullName, rollNo: s.rollNo, standard: s.standard });
 
-        const newStatus = passed ? "Passed" : "Failed";
+    // Highest class first, so that moving classes inside one session frees the roll numbers above.
+    const order = (s) => {
+      const num = parseInt(s.standard);
+      return isNaN(num) ? stdNames.indexOf(s.standard) : num;
+    };
+    studentData.sort((a, b) => order(b) - order(a) || a.rollNo - b.rollNo);
 
-        await prisma.student.update({
-          where: { id: oldStudent.id },
-          data: { status: newStatus }
-        });
-
-        if (passed) {
-          let newStandard = targetStandard;
-          if (!newStandard || !standardFilter) {
-            const num = parseInt(oldStudent.standard);
-            if (!isNaN(num)) {
-              newStandard = String(num + 1);
-            } else {
-              const stdIdx = stdNames.indexOf(oldStudent.standard);
-              if (stdIdx !== -1 && stdIdx < stdNames.length - 1) {
-                newStandard = stdNames[stdIdx + 1];
-              } else {
-                newStandard = oldStudent.standard;
-              }
-            }
-          }
-
-          // Auto-create standard in DB if not exist
-          try {
-            const existingStdInDb = await prisma.standards.findFirst({ where: { std: newStandard, college: collegeClause || 'svpcet' } });
-            if (!existingStdInDb) {
-              await prisma.standards.create({ data: { std: newStandard, category: 'General', totalFees: 0, college: collegeClause || 'svpcet' } });
-            }
-          } catch (e) {}
-
-          const newStudentData = {
-            fullName: oldStudent.fullName,
-            gender: oldStudent.gender,
-            dateOfBirth: oldStudent.dateOfBirth,
-            rollNo: oldStudent.rollNo,  
-            standard: newStandard,  
-            session: nextSession,  
-            scholarshipApplied: !!oldStudent.scholarshipApplied,  
-            remark: oldStudent.remark || "",  
-            lunchAccepted: !!oldStudent.lunchAccepted,
-            lunchPrice: oldStudent.lunchPrice,
-            busAccepted: !!oldStudent.busAccepted,
-            busStationId: oldStudent.busStationId,
-            busPrice: oldStudent.busPrice,
-            status: "None",  
-            parents: {
-              create: (oldStudent.parents || []).map((parent) => ({
-                fatherName: parent.fatherName,
-                motherName: parent.motherName,
-                fatherContact: parent.fatherContact,
-                motherContact: parent.motherContact,
-                address: parent.address || "",
-              })),
-            },
-            college: collegeClause || 'svpcet'
-          };
-
-          const existingStudentInSession = await prisma.student.findFirst({
-            where: {
-              rollNo: oldStudent.rollNo,
-              session: nextSession,
-              college: collegeClause || 'svpcet'
-            },
+    for (const oldStudent of studentData) {
+      let passed = oldStudent.status === "Passed";
+      if (oldStudent.status === "None" || !oldStudent.status) {
+        if (oldStudent.marks && oldStudent.marks.length > 0) {
+          let sum = 0;
+          oldStudent.marks.forEach(m => {
+            sum += (m.percentage || (m.totalMarks > 0 ? (m.obtainedMarks / m.totalMarks) * 100 : 0));
           });
+          const avg = sum / oldStudent.marks.length;
+          passed = avg >= 40;
+        } else {
+          passed = true; // Default active students to pass
+        }
+      }
 
-          if (existingStudentInSession) {
-            const updatedStudent = await prisma.student.update({
-              where: { id: existingStudentInSession.id },
-              data: {
-                standard: newStandard,
-                fullName: oldStudent.fullName,
-                gender: oldStudent.gender,
-                dateOfBirth: oldStudent.dateOfBirth,
-                scholarshipApplied: !!oldStudent.scholarshipApplied,
-                remark: oldStudent.remark || "",
-                lunchAccepted: !!oldStudent.lunchAccepted,
-                lunchPrice: oldStudent.lunchPrice,
-                busAccepted: !!oldStudent.busAccepted,
-                busStationId: oldStudent.busStationId,
-                busPrice: oldStudent.busPrice
-              }
-            });
-            return updatedStudent;
+      await prisma.student.update({
+        where: { id: oldStudent.id },
+        data: { status: passed ? "Passed" : "Failed" }
+      });
+
+      if (!passed) {
+        notPassed.push(brief(oldStudent));
+        continue;
+      }
+
+      let newStandard = targetStandard;
+      if (!newStandard || !standardFilter) {
+        const num = parseInt(oldStudent.standard);
+        if (!isNaN(num)) {
+          newStandard = String(num + 1);
+        } else {
+          const stdIdx = stdNames.indexOf(oldStudent.standard);
+          if (stdIdx !== -1 && stdIdx < stdNames.length - 1) {
+            newStandard = stdNames[stdIdx + 1];
           } else {
-            const createdStudent = await prisma.student.create({
-              data: newStudentData,
-            });
-            return createdStudent;
+            newStandard = oldStudent.standard;
           }
         }
+      }
 
-        return null;
-      })
-    );
+      // Roll numbers are only unique inside a class. Never overwrite a record in the target
+      // session: either it is this same student (already promoted) or the number is taken.
+      const sameRollNo = await prisma.student.findMany({
+        where: { rollNo: oldStudent.rollNo, session: nextSession, college, id: { not: oldStudent.id } },
+        include: { parents: true }
+      });
+      const existing = sameRollNo.find(s => isSameStudent(oldStudent, s, s.standard === newStandard));
+      if (existing) {
+        alreadyPromoted.push(brief(existing));
+        continue;
+      }
+      const occupant = sameRollNo.find(s => s.standard === newStandard);
+      if (occupant) {
+        conflicts.push({ ...brief(oldStudent), toStandard: newStandard, takenBy: occupant.fullName });
+        continue;
+      }
 
-    const successfulPromotions = promotedStudents.filter(student => student !== null);
-    res.status(200).json(successfulPromotions);
+      // Auto-create standard in DB if not exist
+      try {
+        const existingStdInDb = await prisma.standards.findFirst({ where: { std: newStandard, college } });
+        if (!existingStdInDb) {
+          await prisma.standards.create({ data: { std: newStandard, category: 'General', totalFees: 0, college } });
+        }
+      } catch (e) {}
+
+      // Moving to another class inside the same session: keep the same record.
+      if (nextSession === session) {
+        promoted.push(brief(await prisma.student.update({
+          where: { id: oldStudent.id },
+          data: { standard: newStandard }
+        })));
+        continue;
+      }
+
+      promoted.push(brief(await prisma.student.create({
+        data: {
+          fullName: oldStudent.fullName,
+          gender: oldStudent.gender,
+          dateOfBirth: oldStudent.dateOfBirth,
+          rollNo: oldStudent.rollNo,
+          standard: newStandard,
+          session: nextSession,
+          bloodGroup: oldStudent.bloodGroup,
+          residentialAddress: oldStudent.residentialAddress,
+          correspondenceAddress: oldStudent.correspondenceAddress,
+          photoUrl: oldStudent.photoUrl,
+          nationality: oldStudent.nationality,
+          religion: oldStudent.religion,
+          denomination: oldStudent.denomination,
+          language: oldStudent.language,
+          motherTongue: oldStudent.motherTongue,
+          scholarshipApplied: !!oldStudent.scholarshipApplied,
+          remark: oldStudent.remark || "",
+          lunchAccepted: !!oldStudent.lunchAccepted,
+          lunchPrice: oldStudent.lunchPrice,
+          busAccepted: !!oldStudent.busAccepted,
+          busStationId: oldStudent.busStationId,
+          busPrice: oldStudent.busPrice,
+          status: "None",
+          parents: {
+            create: (oldStudent.parents || []).map((parent) => ({
+              fatherName: parent.fatherName,
+              motherName: parent.motherName,
+              fatherContact: parent.fatherContact,
+              motherContact: parent.motherContact,
+              distanceFromSchool: parent.distanceFromSchool,
+              preferredPhoneNumber: parent.preferredPhoneNumber,
+              address: parent.address || "",
+            })),
+          },
+          college
+        },
+      })));
+    }
+
+    res.status(200).json({ promoted, alreadyPromoted, notPassed, conflicts });
   } catch (error) {
     console.error("Promotion error:", error);
     res.status(500).json({ error: "An error occurred during promotion." });

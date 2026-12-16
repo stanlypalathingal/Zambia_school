@@ -25,10 +25,7 @@ async function main() {
             college: college,
           },
         },
-        update: {
-          password: password,
-          role: "admin",
-        },
+        update: {}, // keep the password the school has chosen
         create: {
           username: username,
           password: password,
