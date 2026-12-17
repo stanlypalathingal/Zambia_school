@@ -1,327 +1,380 @@
-# =========================================================
-# School ERP - installer and updater in one file
-#
-# New computer      : installs everything (needs internet once).
-# ERP already there : takes a backup, replaces the program files and
-#                     restarts the ERP. No internet needed. Student data,
-#                     photos, users and passwords are not touched.
-#
-# To make the single file for a school computer, run build_installer.ps1.
-# =========================================================
+<#
+=============================================================================
+ School ERP (Zambia) - deployment for Windows (one file)
+
+ Open PowerShell in the project folder (C:\school_erp\newzambia) and run:
+
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass     (once per PowerShell window)
+   .\deploy-windows.ps1 start
+
+ Day to day:
+   .\deploy-windows.ps1 start           start the ERP
+   .\deploy-windows.ps1 stop | restart
+   .\deploy-windows.ps1 status          is it running, and which version?
+   .\deploy-windows.ps1 logs            watch the logs (Ctrl+C to leave)
+   .\deploy-windows.ps1 update          make this computer the same as GitHub: backs up the
+                                        database, gets the newest code, updates the database
+                                        if needed and restarts   <-- use after every push
+   .\deploy-windows.ps1 migrate         apply database structure changes only
+
+ New computer: copy only this file to it and run  .\deploy-windows.ps1
+ That installs everything, gets the code from GitHub and starts the ERP.
+
+ Only "update" and a new installation need internet. Daily use does not.
+ Students, fees, photos, users and passwords are never changed by an update.
+
+ Options:
+   -Path C:\folder  the ERP folder, when this file is not inside it
+   -Reinstall       repeat the installation on a computer that already has the ERP
+=============================================================================
+#>
+[CmdletBinding()]
 param(
-    [string]$InstallPath = "C:\school_erp\newzambia",
-    [switch]$NewInstall
+  [Parameter(Position = 0)]
+  [ValidateSet('install', 'start', 'stop', 'restart', 'status', 'logs', 'update', 'migrate')]
+  [string]$Command = 'install',
+  [string]$Path = '',
+  [switch]$Reinstall,
+  [switch]$NoPull,             # used by "update" itself
+  [string]$OldProgram = ''     # used by "update" itself
 )
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+# This script checks exit codes itself (PowerShell 7.4+ would stop on them).
+if (Test-Path variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference = $false }
 
-function Wait-BeforeExit {
-    Write-Host ""
-    try { Read-Host "Press Enter to exit" | Out-Null } catch {}
+$RepoUrl = 'https://github.com/stanlypalathingal/Zambia_school.git'
+$Branch = 'main'
+$BackendPort = 5000
+$FrontendPort = 5173
+
+# The ERP folder: -Path wins, else the folder of this file, else the usual place.
+if ($Path) { $Root = $Path.TrimEnd('\', '/') }
+elseif (Test-Path (Join-Path $PSScriptRoot 'backend\server.js')) { $Root = $PSScriptRoot }
+else { $Root = 'C:\school_erp\newzambia' }
+$State = Join-Path $Root '.run'
+$Logs = Join-Path $State 'logs'
+
+# ---------------------------------------------------------------- helpers
+function Step($t) { Write-Host ""; Write-Host "==> $t" -ForegroundColor Cyan }
+function Ok($t)   { Write-Host "    $t" -ForegroundColor Green }
+function Warn($t) { Write-Host "    $t" -ForegroundColor Yellow }
+function Die($t)  { Write-Host "Error: $t" -ForegroundColor Red; exit 1 }
+
+# Runs git, npm or node, shows the output and returns the exit code. Their notes on the
+# error stream are not failures.
+function Invoke-Tool([scriptblock]$Tool) {
+  $ErrorActionPreference = 'Continue'
+  & $Tool | Out-Host
+  return $LASTEXITCODE
 }
 
-# Shows the reason and keeps the window open, so the message can be read.
-function Stop-Setup([string]$Reason) {
-    Write-Host ""
-    Write-Host "[STOPPED] $Reason" -ForegroundColor Red
-    Wait-BeforeExit
-    exit 1
+function Invoke-Git {
+  $ErrorActionPreference = 'Continue'
+  & git -c 'safe.directory=*' -c 'core.quotepath=off' -C $Root @args
 }
 
-Write-Host ""
-Write-Host "============================================="
-Write-Host "      School ERP Setup and Update"
-Write-Host "============================================="
-Write-Host ""
+function Refresh-EnvironmentPath {
+  $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+}
 
-# ---------------------------------------------------------
-# ADMINISTRATOR PRIVILEGES
-# ---------------------------------------------------------
+function Test-Installed {
+  foreach ($item in 'backend\server.js', 'backend\.env', 'backend\node_modules', 'frontend\node_modules') {
+    if (-not (Test-Path (Join-Path $Root $item))) { return $false }
+  }
+  return $true
+}
+
+function Need-Installed {
+  if (-not (Test-Installed)) {
+    Die "No complete ERP was found in $Root. If it is in another folder, add  -Path C:\that\folder . On a new computer run  .\deploy-windows.ps1"
+  }
+}
+
+function Read-Text([string]$File) {
+  if (-not (Test-Path -LiteralPath $File)) { return '' }
+  return ([IO.File]::ReadAllText($File) -replace "`r", '').Trim()
+}
+
+# ---------------------------------------------------------------- start and stop
+# Every node process of this ERP, also when it was started at Windows login.
+function Get-ErpProcessId {
+  $ids = @()
+  $ids += Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($Root.ToLower() + '\') } |
+    ForEach-Object { $_.ProcessId }
+  foreach ($port in $BackendPort, $FrontendPort) {
+    $owner = Get-PortOwner $port
+    if ($owner -and $owner.Name -eq 'node') { $ids += $owner.Id }
+  }
+  return @($ids | Select-Object -Unique)
+}
+
+function Get-PortOwner([int]$Port) {
+  $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $c) { return $null }
+  $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
+  return [pscustomobject]@{ Id = $c.OwningProcess; Name = $(if ($proc) { $proc.ProcessName } else { 'unknown' }) }
+}
+
+function Get-Page([string]$Url) {
+  try {
+    $req = [System.Net.WebRequest]::Create($Url); $req.Proxy = $null; $req.Timeout = 5000
+    $resp = $req.GetResponse()
+    $reader = New-Object IO.StreamReader($resp.GetResponseStream())
+    $text = $reader.ReadToEnd(); $reader.Close(); $resp.Close()
+    return "$text "
+  } catch { return $null }
+}
+function Test-Backend  { return [bool](Get-Page "http://127.0.0.1:$BackendPort/admin-auth/status") }
+function Test-Frontend { return [bool](Get-Page "http://127.0.0.1:$FrontendPort/") }
+
+function Stop-Processes {
+  for ($i = 0; $i -lt 10; $i++) {
+    $ids = @(Get-ErpProcessId)
+    if ($ids.Count -eq 0) { return }
+    foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 1
+  }
+  throw 'The running ERP could not be stopped. Open PowerShell with "Run as administrator" and try again.'
+}
+
+function Stop-App {
+  if (@(Get-ErpProcessId).Count -eq 0) { Warn 'Not running'; return }
+  Stop-Processes
+  Ok 'Stopped'
+}
+
+function Start-Part([string]$Name, [string]$Script, [string]$Extra) {
+  $folder = Join-Path $Root $Name
+  $node = (Get-Command node).Source
+  Start-Process -FilePath $node -ArgumentList ("`"$(Join-Path $folder $Script)`" $Extra").Trim() -WorkingDirectory $folder -WindowStyle Hidden `
+    -RedirectStandardOutput (Join-Path $Logs "$Name.out.log") -RedirectStandardError (Join-Path $Logs "$Name.err.log")
+}
+
+# Returns $true when both parts answer.
+function Start-App {
+  Stop-Processes
+  foreach ($port in $BackendPort, $FrontendPort) {
+    $owner = Get-PortOwner $port
+    if ($owner) { throw "Port $port is used by another program: $($owner.Name) (process $($owner.Id)). Close it and try again." }
+  }
+  New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+  Start-Part 'backend' 'server.js' ''
+  Start-Part 'frontend' 'node_modules\vite\bin\vite.js' "--port $FrontendPort --strictPort"
+  for ($i = 0; $i -lt 45; $i++) {
+    if ((Test-Backend) -and (Test-Frontend)) { Ok 'The ERP is up'; return $true }
+    Start-Sleep -Seconds 2
+  }
+  foreach ($name in 'backend', 'frontend') {
+    $log = Join-Path $Logs "$name.err.log"
+    if (Test-Path $log) { Get-Content $log -Tail 20 | Out-Host }
+  }
+  Warn 'The ERP did not answer. Check the logs:  .\deploy-windows.ps1 logs'
+  return $false
+}
+
+function Finish {
+  Write-Host ''
+  Write-Host 'The School ERP is running.' -ForegroundColor White
+  Write-Host "  Open:           http://localhost:$FrontendPort"
+  Write-Host "  Administrator:  http://localhost:$FrontendPort/admin"
+  if ("$(Get-Page "http://127.0.0.1:$BackendPort/admin-auth/status")" -match '"configured":\s*false') {
+    Warn 'The administrator name and password are not set yet. Open the Administrator page and choose them now.'
+  }
+  Write-Host ''
+  Write-Host '  After a new push, update this computer with:  .\deploy-windows.ps1 update'
+}
+
+# Shows the end of every log, then each new line, until Ctrl+C.
+function Watch-Logs {
+  $shown = @{}
+  while ($true) {
+    foreach ($file in Get-ChildItem (Join-Path $Logs '*.log')) {
+      $lines = @(Get-Content $file.FullName -ErrorAction SilentlyContinue)
+      if (-not $shown.ContainsKey($file.Name)) { $shown[$file.Name] = [Math]::Max(0, $lines.Count - 40) }
+      if ($lines.Count -lt $shown[$file.Name]) { $shown[$file.Name] = 0 }   # the ERP was restarted
+      for ($i = $shown[$file.Name]; $i -lt $lines.Count; $i++) { Write-Host "[$($file.BaseName)] $($lines[$i])" }
+      $shown[$file.Name] = $lines.Count
+    }
+    Start-Sleep -Seconds 2
+  }
+}
+
+# ---------------------------------------------------------------- database
+function Backup-Database([string]$File) {
+  $envFile = Join-Path $Root 'backend\.env'
+  if ((Read-Text $envFile) -notmatch 'DATABASE_URL\s*=\s*"?postgres(?:ql)?://([^:]+):([^@]+)@([^:/]+):(\d+)/([^?"\s]+)') {
+    throw "The database address in $envFile could not be read."
+  }
+  $user = $Matches[1]; $password = [Uri]::UnescapeDataString($Matches[2]); $server = $Matches[3]; $port = $Matches[4]; $name = $Matches[5]
+
+  $pgDump = Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin\pg_dump.exe' -ErrorAction SilentlyContinue |
+    Sort-Object { ($_.Directory.Parent.Name -as [double]) } -Descending | Select-Object -First 1 -ExpandProperty FullName
+  if (-not $pgDump) { $pgDump = (Get-Command pg_dump -ErrorAction SilentlyContinue).Source }
+  if (-not $pgDump) { throw 'pg_dump was not found, so no backup could be taken.' }
+
+  $env:PGPASSWORD = $password
+  $code = Invoke-Tool { & $pgDump -w -h $server -p $port -U $user -d $name -f $File }
+  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+  $complete = (Test-Path $File) -and (Select-String -Path $File -Pattern 'PostgreSQL database dump complete' -Quiet)
+  if ($code -ne 0 -or -not $complete) { throw 'The database backup failed.' }
+}
+
+function Invoke-Migrate {
+  Step 'Applying database structure changes (safe to repeat)'
+  Push-Location (Join-Path $Root 'backend')
+  try {
+    if ((Invoke-Tool { node node_modules/prisma/build/index.js generate }) -ne 0) { throw 'Prisma could not be prepared.' }
+    if ((Invoke-Tool { node node_modules/prisma/build/index.js db push --skip-generate }) -ne 0) { throw 'The database structure could not be updated.' }
+  } finally { Pop-Location }
+}
+
+# ---------------------------------------------------------------- packages
+function Test-PackagesMissing([string]$Folder) {
+  $package = Get-Content (Join-Path $Folder 'package.json') -Raw | ConvertFrom-Json
+  foreach ($group in 'dependencies', 'devDependencies') {
+    if (-not $package.$group) { continue }
+    foreach ($name in $package.$group.PSObject.Properties.Name) {
+      if (-not (Test-Path (Join-Path $Folder "node_modules\$name"))) { return $true }
+    }
+  }
+  return $false
+}
+
+# Installs packages only where the package list differs from the old program. Returns
+# $true when the backend packages were touched.
+function Install-ChangedPackages([string]$Old) {
+  $backendTouched = $false
+  foreach ($part in 'backend', 'frontend') {
+    $folder = Join-Path $Root $part
+    $changed = (Read-Text (Join-Path $folder 'package.json')) -ne (Read-Text (Join-Path $Old "$part\package.json"))
+    if (-not $changed -and -not (Test-PackagesMissing $folder)) { continue }
+    Step "Installing packages ($part)"
+    Push-Location $folder
+    try { $code = Invoke-Tool { npm install --no-audit --no-fund --loglevel=error } } finally { Pop-Location }
+    if ($code -ne 0) { throw "Installing the $part packages failed." }
+    # npm may rewrite the lock file; keep it the same as on GitHub.
+    Invoke-Git checkout --quiet '--' "$part/package-lock.json" | Out-Null
+    if ($part -eq 'backend') { $backendTouched = $true }
+  }
+  return $backendTouched
+}
+
+# ---------------------------------------------------------------- update
+# Files made on this computer that an update must never remove.
+$KeepFiles = 'backend/.env', 'backend/session_store.json', 'backend/admin_credentials.json', 'frontend/.env'
+
+function Copy-ProgramFile([string]$From, [string]$To, [string]$Relative) {
+  $source = Join-Path $From $Relative
+  if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return }
+  $target = Join-Path $To $Relative
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+  Copy-Item -LiteralPath $source -Destination $target -Force
+}
+
+# Part 2 of "update": runs in the new copy of this script, after the code was replaced.
+function Complete-Update([string]$Old) {
+  $backendTouched = Install-ChangedPackages $Old
+  $schema = 'backend\prisma\schema.prisma'
+  if ($backendTouched -or (Read-Text (Join-Path $Root $schema)) -ne (Read-Text (Join-Path $Old $schema))) { Invoke-Migrate }
+  Step 'Starting the ERP'
+  if (-not (Start-App)) { throw 'The new version did not start.' }
+}
+
+function Update-App {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Die 'Git is not installed. Install it from https://git-scm.com/download/win and try again.' }
+
+  Step 'Getting the newest code from GitHub'
+  if (-not (Test-Path (Join-Path $Root '.git'))) { Invoke-Git init --quiet }
+  $origin = "$(Invoke-Git config --get remote.origin.url)"
+  if (-not $origin) { Invoke-Git remote add origin $RepoUrl }
+  elseif ($origin -notmatch '[:/]stanlypalathingal/Zambia_school(\.git)?/?$') {
+    Invoke-Git remote set-url origin $RepoUrl
+    Ok "Now connected to $RepoUrl"
+  }
+  if ((Invoke-Tool { Invoke-Git fetch origin "+refs/heads/${Branch}:refs/remotes/origin/$Branch" }) -ne 0) {
+    Die 'Could not reach GitHub, so nothing was changed. Check the internet connection, and that the GitHub account signed in on this computer can open the repository.'
+  }
+  $new = "$(Invoke-Git rev-parse "origin/$Branch")"
+  $oldHead = "$(Invoke-Git rev-parse --verify --quiet HEAD)"
+  $changes = @(Invoke-Git status --porcelain --untracked-files=no)
+  $newFiles = @(Invoke-Git ls-tree -r --name-only $new)
+  if ($newFiles -notcontains 'deploy-windows.ps1') { Die "The version on GitHub ($Branch) does not have deploy-windows.ps1 yet. Merge it first. Nothing was changed." }
+
+  if ($oldHead -eq $new -and $changes.Count -eq 0) {
+    Ok 'This computer is already the same as GitHub.'
+    if (-not ((Test-Backend) -and (Test-Frontend))) { if (-not (Start-App)) { exit 1 } }
+    return
+  }
+  if ($oldHead) { Invoke-Git log --no-decorate --oneline -15 "$oldHead..$new" | ForEach-Object { Write-Host "    $_" } }
+  if ($changes.Count -gt 0 -and $oldHead) { Warn "$($changes.Count) file(s) were changed on this computer. They will be replaced; copies are kept in the backup." }
+
+  Step 'Backing up the database and the old program'
+  $backup = Join-Path (Split-Path -Parent $Root) ('update_backups\' + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
+  $old = Join-Path $backup 'old_program'
+  New-Item -ItemType Directory -Force -Path $old | Out-Null
+  try {
+    Backup-Database (Join-Path $backup 'database.sql')
+    $files = @($newFiles) + @($KeepFiles)
+    if ($oldHead) { $files += @(Invoke-Git ls-files) }
+    foreach ($file in ($files | Select-Object -Unique)) { Copy-ProgramFile $Root $old $file }
+  } catch { Die "$($_.Exception.Message) Nothing was changed." }
+  Ok "Saved in $backup"
+
+  $failed = ''
+  try {
+    Step 'Replacing the program'
+    Stop-Processes
+    Invoke-Git symbolic-ref HEAD "refs/heads/$Branch"
+    if ((Invoke-Tool { Invoke-Git reset --hard --quiet $new }) -ne 0) { throw 'The program files could not be replaced.' }
+    foreach ($file in $KeepFiles) {
+      if (-not (Test-Path -LiteralPath (Join-Path $Root $file))) { Copy-ProgramFile $old $Root $file }
+    }
+    Ok "Same as GitHub now: $(Invoke-Git log -1 --format='%h %s')"
+
+    $shell = (Get-Process -Id $PID).Path
+    $fresh = Join-Path $Root 'deploy-windows.ps1'
+    $code = Invoke-Tool { & $shell -NoProfile -ExecutionPolicy Bypass -File $fresh update -NoPull -Path $Root -OldProgram $old }
+    if ($code -ne 0) { $failed = 'The new version could not be completed.' }
+  } catch { $failed = $_.Exception.Message }
+  if (-not $failed) { return }
+
+  Warn "$failed Putting the old version back..."
+  try {
+    Stop-Processes
+    $newPackages = Join-Path $backup 'new_packages'
+    foreach ($file in 'backend/package.json', 'frontend/package.json') { Copy-ProgramFile $Root $newPackages $file }
+    if ($oldHead) { Invoke-Git reset --hard --quiet $oldHead }
+    Get-ChildItem $old -Recurse -File -Force | ForEach-Object {
+      Copy-ProgramFile $old $Root $_.FullName.Substring((Resolve-Path $old).Path.Length).TrimStart('\', '/')
+    }
+    [void](Install-ChangedPackages $newPackages)
+    Start-OldVersion
+  } catch {
+    Die "$failed The old version could not be put back automatically: $($_.Exception.Message) The old files and the database backup are in $backup"
+  }
+  Die "$failed The old version was put back and no data was lost. Backup: $backup"
+}
+
+function Start-OldVersion {
+  New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+  Start-Part 'backend' 'server.js' ''
+  Start-Part 'frontend' 'node_modules\vite\bin\vite.js' "--port $FrontendPort --strictPort"
+}
+
+# ---------------------------------------------------------------- new installation
 function Test-IsAdmin {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-$isAdmin = Test-IsAdmin
-
-if (-not $isAdmin) {
-    Write-Host "[!] Asking for Administrator rights..." -ForegroundColor Yellow
-    try {
-        $relaunch = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -InstallPath `"$InstallPath`""
-        if ($NewInstall) { $relaunch += " -NewInstall" }
-        Start-Process powershell -Verb RunAs -ArgumentList $relaunch -ErrorAction Stop
-        exit
-    } catch {
-        Write-Host "[WARN] Administrator rights were not given. Continuing without them..." -ForegroundColor Yellow
-    }
+  $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# =========================================================
-# PROGRAM FILES (filled in by build_installer.ps1)
-# =========================================================
-$payloadVersion = "source"
-$payload = @'
-'@
-
-# Puts the new program files in $Destination.
-function Expand-ProgramFiles([string]$Destination) {
-    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-    if ($payload.Trim()) {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipPath = Join-Path $Destination "_program.zip"
-        [IO.File]::WriteAllBytes($zipPath, [Convert]::FromBase64String($payload))
-        Expand-Archive -Path $zipPath -DestinationPath $Destination -Force -ErrorAction Stop
-        Remove-Item $zipPath -Force
-    } else {
-        throw "This file does not contain the program. Run build_installer.ps1 and use the file it creates."
-    }
-    if (-not (Test-Path (Join-Path $Destination "backend\server.js"))) { throw "The program files could not be unpacked." }
-}
-
-# =========================================================
-# UPDATE OF AN EXISTING ERP
-# =========================================================
-function Test-ErpInstalled([string]$Folder) {
-    foreach ($item in "backend\server.js", "backend\.env", "backend\node_modules", "frontend\node_modules") {
-        if (-not (Test-Path (Join-Path $Folder $item))) { return $false }
-    }
-    return $true
-}
-
-function Get-DatabaseSettings([string]$EnvFile) {
-    $text = Get-Content $EnvFile -Raw
-    if ($text -notmatch 'DATABASE_URL\s*=\s*"?postgres(?:ql)?://([^:]+):([^@]+)@([^:/]+):(\d+)/([^?"\s]+)') {
-        throw "The database address in $EnvFile could not be read. Nothing was changed."
-    }
-    return @{
-        User = $Matches[1]; Password = [Uri]::UnescapeDataString($Matches[2])
-        Server = $Matches[3]; Port = $Matches[4]; Name = $Matches[5]
-    }
-}
-
-function Find-PgDump {
-    $hit = Get-ChildItem "C:\Program Files\PostgreSQL\*\bin\pg_dump.exe" -ErrorAction SilentlyContinue |
-        Sort-Object { ($_.Directory.Parent.Name -as [double]) } -Descending | Select-Object -First 1
-    if ($hit) { return $hit.FullName }
-    $cmd = Get-Command pg_dump -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
-
-function Backup-Database($Db, [string]$File) {
-    $ErrorActionPreference = "Continue"   # pg_dump is judged by its result
-    $pgDump = Find-PgDump
-    if (-not $pgDump) { throw "pg_dump was not found, so no backup could be taken. Nothing was changed." }
-    $env:PGPASSWORD = $Db.Password
-    & $pgDump -w -h $Db.Server -p $Db.Port -U $Db.User -d $Db.Name -f $File
-    $code = $LASTEXITCODE
-    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-    $complete = (Test-Path $File) -and (Select-String -Path $File -Pattern "PostgreSQL database dump complete" -Quiet)
-    if ($code -ne 0 -or -not $complete) { throw "The database backup failed. Nothing was changed." }
-}
-
-# Every node process that belongs to this ERP. nodemon and vite carry the folder in their
-# command line; the server itself is found by its port.
-function Get-ErpProcessId([string]$Folder) {
-    $ids = @()
-    $ids += Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($Folder.ToLower() + "\") } |
-        ForEach-Object { $_.ProcessId }
-    foreach ($port in 5000, 5173) {
-        $ids += Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
-            ForEach-Object { Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue } |
-            Where-Object { $_.ProcessName -eq "node" } | ForEach-Object { $_.Id }
-    }
-    return @($ids | Select-Object -Unique)
-}
-
-function Stop-Erp([string]$Folder) {
-    for ($i = 0; $i -lt 10; $i++) {
-        $ids = @(Get-ErpProcessId $Folder)
-        if ($ids.Count -eq 0) { return }
-        foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Seconds 1
-    }
-    throw "The running ERP could not be stopped. Restart the computer and run this file again."
-}
-
-function Start-Erp([string]$Folder) {
-    $launcher = Join-Path (Split-Path -Parent $Folder) "Start_School_ERP.vbs"
-    if (Test-Path $launcher) {
-        # Through explorer, so the ERP runs as the normal user and not as Administrator.
-        Start-Process explorer.exe -ArgumentList "`"$launcher`""
-    } else {
-        Start-Process cmd.exe -ArgumentList "/c npm start" -WorkingDirectory (Join-Path $Folder "backend") -WindowStyle Hidden
-        Start-Process cmd.exe -ArgumentList "/c npm run dev" -WorkingDirectory (Join-Path $Folder "frontend") -WindowStyle Hidden
-    }
-}
-
-function Test-Page([string]$Url, [int]$Seconds) {
-    $end = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $end) {
-        try {
-            $page = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
-            if ($page.StatusCode -eq 200) { return $page.Content }
-        } catch {}
-        Start-Sleep -Seconds 2
-    }
-    return $null
-}
-
-function Get-PlainText([string]$File) {
-    if (-not (Test-Path $File)) { return "" }
-    return ([IO.File]::ReadAllText($File) -replace "`r", "").Trim()
-}
-
-function Get-MissingPackages([string]$Folder) {
-    $package = Get-Content (Join-Path $Folder "package.json") -Raw | ConvertFrom-Json
-    $names = @()
-    foreach ($group in "dependencies", "devDependencies") {
-        if ($package.$group) { $names += $package.$group.PSObject.Properties.Name }
-    }
-    return @($names | Where-Object { -not (Test-Path (Join-Path $Folder "node_modules\$_")) })
-}
-
-# Runs npm or node, shows its output and returns the exit code. Their notes on the
-# error stream must not count as a failure.
-function Invoke-Tool([scriptblock]$Command) {
-    $ErrorActionPreference = "Continue"
-    & $Command | Out-Host
-    return $LASTEXITCODE
-}
-
-function Restore-ProgramFiles([string]$Folder, [string]$OldCode, $Added) {
-    Get-ChildItem $OldCode -Recurse -File -Force | ForEach-Object {
-        $relative = $_.FullName.Substring($OldCode.Length).TrimStart("\", "/")
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Folder $relative) -Force -ErrorAction Stop
-    }
-    foreach ($file in $Added) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
-}
-
-function Update-Erp([string]$Folder) {
-    $ErrorActionPreference = "Stop"   # any unexpected error stops the update
-    $Folder = (Resolve-Path $Folder).Path.TrimEnd("\", "/")
-    $backupFolder = Join-Path (Split-Path -Parent $Folder) ("update_backups\" + (Get-Date -Format "yyyy-MM-dd_HHmmss"))
-    $oldCode = Join-Path $backupFolder "old_program"
-    $staging = Join-Path $backupFolder "new_program"
-    New-Item -ItemType Directory -Path $oldCode -Force | Out-Null
-    $oldCode = (Resolve-Path $oldCode).Path
-
-    Write-Host "School ERP found in $Folder" -ForegroundColor Green
-    Write-Host "Updating to version $payloadVersion. Please do not close this window."
-    Write-Host ""
-
-    Write-Host "[1/5] Backing up the database..." -ForegroundColor Cyan
-    Backup-Database (Get-DatabaseSettings (Join-Path $Folder "backend\.env")) (Join-Path $backupFolder "database.sql")
-    Write-Host "[OK] Backup saved in $backupFolder" -ForegroundColor Green
-
-    Write-Host "[2/5] Unpacking the new program..." -ForegroundColor Cyan
-    Expand-ProgramFiles $staging
-    $staging = (Resolve-Path $staging).Path
-
-    Write-Host "[3/5] Stopping the ERP..." -ForegroundColor Cyan
-    Stop-Erp $Folder
-
-    $added = New-Object System.Collections.ArrayList
-    try {
-        Write-Host "[4/5] Replacing the program files..." -ForegroundColor Cyan
-        $schemaFile = Join-Path $Folder "backend\prisma\schema.prisma"
-        $oldSchema = Get-PlainText $schemaFile
-
-        foreach ($file in Get-ChildItem $staging -Recurse -File -Force) {
-            $relative = $file.FullName.Substring($staging.Length).TrimStart("\", "/")
-            $target = Join-Path $Folder $relative
-            if (Test-Path -LiteralPath $target) {
-                $saved = Join-Path $oldCode $relative
-                New-Item -ItemType Directory -Path (Split-Path -Parent $saved) -Force | Out-Null
-                Copy-Item -LiteralPath $target -Destination $saved -Force -ErrorAction Stop
-            } else {
-                New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-                [void]$added.Add($target)
-            }
-            Copy-Item -LiteralPath $file.FullName -Destination $target -Force -ErrorAction Stop
-        }
-
-        # Only when a later version really needs it: new packages (internet) or database changes.
-        foreach ($part in "backend", "frontend") {
-            $partFolder = Join-Path $Folder $part
-            $missing = @(Get-MissingPackages $partFolder)
-            if ($missing.Count -gt 0) {
-                Write-Host "New packages are needed, so internet is required: $($missing -join ', ')" -ForegroundColor Yellow
-                Push-Location $partFolder
-                $code = Invoke-Tool { npm install }
-                Pop-Location
-                if ($code -ne 0) { throw "The new packages could not be downloaded." }
-            }
-        }
-        if ((Get-PlainText $schemaFile) -ne $oldSchema) {
-            Write-Host "Updating the database structure..." -ForegroundColor Yellow
-            Push-Location (Join-Path $Folder "backend")
-            $code = Invoke-Tool { node node_modules/prisma/build/index.js generate }
-            if ($code -eq 0) { $code = Invoke-Tool { node node_modules/prisma/build/index.js db push --skip-generate } }
-            Pop-Location
-            if ($code -ne 0) { throw "The database structure could not be updated." }
-        }
-
-        Write-Host "[5/5] Starting the ERP and checking it (up to two minutes)..." -ForegroundColor Cyan
-        Start-Erp $Folder
-        $status = Test-Page "http://127.0.0.1:5000/admin-auth/status" 120
-        if (-not $status) { throw "The new version did not start." }
-        if (-not (Test-Page "http://127.0.0.1:5173/" 60)) { throw "The new screens did not start." }
-    } catch {
-        $reason = $_.Exception.Message
-        Write-Host "[!] $reason Putting the old version back..." -ForegroundColor Yellow
-        try {
-            Stop-Erp $Folder
-            Restore-ProgramFiles $Folder $oldCode $added
-            Start-Erp $Folder
-        } catch {
-            throw "$reason The old version could not be put back automatically: $($_.Exception.Message) The old files and the database backup are in $backupFolder"
-        }
-        throw "$reason The old version was put back and no data was lost. Details are in $backupFolder"
-    }
-
-    Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host ""
-    Write-Host "=============================================" -ForegroundColor Green
-    Write-Host "       UPDATE COMPLETED SUCCESSFULLY" -ForegroundColor Green
-    Write-Host "=============================================" -ForegroundColor Green
-    Write-Host "Backup of the database and the old program: $backupFolder"
-    if ($status -match '"configured":\s*false') {
-        Write-Host ""
-        Write-Host "IMPORTANT: choose the administrator name and password now, at" -ForegroundColor Yellow
-        Write-Host "           http://localhost:5173/admin" -ForegroundColor Yellow
-        Start-Process explorer.exe -ArgumentList "http://localhost:5173/admin"
-    }
-}
-
-# =========================================================
-# DECIDE: UPDATE OR NEW INSTALLATION
-# =========================================================
-while (-not $NewInstall -and -not (Test-ErpInstalled $InstallPath)) {
-    Write-Host "No complete School ERP was found in $InstallPath" -ForegroundColor Yellow
-    Write-Host "  - New computer: type NEW"
-    Write-Host "  - ERP is in another folder: type that folder (it contains 'backend' and 'frontend')"
-    $answer = "$(Read-Host 'Your choice')".Trim().Trim('"')
-    if ($answer -eq "NEW") { $NewInstall = $true }
-    elseif ($answer) { $InstallPath = $answer.TrimEnd("\") }
-    else { Stop-Setup "Nothing was chosen. Nothing was changed." }
-    Write-Host ""
-}
-
-if (-not $NewInstall) {
-    try { Update-Erp $InstallPath } catch { Stop-Setup $_.Exception.Message }
-    Wait-BeforeExit
-    exit 0
-}
-
-# =========================================================
-# NEW INSTALLATION - CONFIGURATION
-# =========================================================
-
-$repoFolder = $InstallPath.TrimEnd("\")
+function Install-App {
+$ErrorActionPreference = 'Continue'
+$repoFolder = $Root
+$repoName = Split-Path -Leaf $repoFolder
 $baseFolder = Split-Path -Parent $repoFolder
-
 $frontendFolder = "$repoFolder\frontend"
 $backendFolder = "$repoFolder\backend"
 
@@ -336,11 +389,6 @@ $jwtSecret = "school_erp_jwt_secret_change_this"
 $frontendUrl = "http://localhost:5173"
 
 # Helper function to refresh PATH environment variable
-function Refresh-EnvironmentPath {
-    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:Path = "$machinePath;$userPath"
-}
 
 # =========================================================
 # STEP 1 - CREATE SCHOOL_ERP BASE FOLDER
@@ -356,12 +404,62 @@ if (-not (Test-Path $baseFolder)) {
 Write-Host ""
 
 # =========================================================
-# STEP 2 - COPY THE PROGRAM FILES
+# STEP 2 - GIT AND THE PROGRAM
 # =========================================================
 
-Write-Host "[2] Copying the program files to $repoFolder..." -ForegroundColor Cyan
-try { Expand-ProgramFiles $repoFolder } catch { Stop-Setup $_.Exception.Message }
-Write-Host "[OK] Program files copied (version $payloadVersion)." -ForegroundColor Green
+Write-Host "[2] Checking Git..." -ForegroundColor Cyan
+Refresh-EnvironmentPath
+
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $gitVersion = git --version
+    Write-Host "[OK] Git is already installed ($gitVersion)." -ForegroundColor Green
+} else {
+    Write-Host "[!] Git is missing. Installing Git..." -ForegroundColor Yellow
+    $gitInstalled = $false
+
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Write-Host "Attempting installation via winget..."
+        winget install --id Git.Git --exact --source winget --accept-source-agreements --accept-package-agreements --silent
+        if ($LASTEXITCODE -eq 0) { $gitInstalled = $true }
+    }
+
+    if (-not $gitInstalled) {
+        Write-Host "Downloading Git standalone installer..." -ForegroundColor Yellow
+        $gitSetupPath = "$env:TEMP\git_setup.exe"
+        $gitUrl = "https://github.com/git-for-windows/git/releases/download/v2.44.0.windows.1/Git-2.44.0-64-bit.exe"
+        try {
+            Invoke-WebRequest -Uri $gitUrl -OutFile $gitSetupPath -UseBasicParsing
+            Start-Process -FilePath $gitSetupPath -ArgumentList "/VERYSILENT /NORESTART /NOCANCEL /SP-" -Wait
+            $gitInstalled = $true
+        } catch {
+            Write-Host "[WARN] Direct Git download failed: $_" -ForegroundColor Yellow
+        }
+    }
+
+    Refresh-EnvironmentPath
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        Write-Host "[OK] Git installed successfully." -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] Git installation could not be verified automatically. Please verify PATH." -ForegroundColor Yellow
+    }
+}
+Write-Host ""
+
+if (Test-Path (Join-Path $repoFolder "backend\server.js")) {
+    Write-Host "[OK] Program files found in $repoFolder" -ForegroundColor Green
+} else {
+    Write-Host "Getting the program from GitHub. If a GitHub sign-in window opens, sign in." -ForegroundColor Yellow
+    New-Item -ItemType Directory -Path $repoFolder -Force | Out-Null
+    Invoke-Git init --quiet
+    Invoke-Git remote add origin $RepoUrl
+    Invoke-Git fetch origin "+refs/heads/${Branch}:refs/remotes/origin/$Branch"
+    Invoke-Git symbolic-ref HEAD "refs/heads/$Branch"
+    Invoke-Git reset --hard --quiet "origin/$Branch"
+    if (-not (Test-Path (Join-Path $repoFolder "backend\server.js"))) {
+        throw "The program could not be downloaded from GitHub. Check the internet connection and the GitHub sign-in."
+    }
+    Write-Host "[OK] Program downloaded to $repoFolder" -ForegroundColor Green
+}
 Write-Host ""
 
 # =========================================================
@@ -801,8 +899,8 @@ wStyle = 0
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 
 ' Dynamic path resolution for Backend
-If fso.FolderExists(scriptDir & "\newzambia\backend") Then
-    backendDir = scriptDir & "\newzambia\backend"
+If fso.FolderExists(scriptDir & "\$repoName\backend") Then
+    backendDir = scriptDir & "\$repoName\backend"
 ElseIf fso.FolderExists(scriptDir & "\backend") Then
     backendDir = scriptDir & "\backend"
 ElseIf fso.FolderExists("$backendFolder") Then
@@ -812,8 +910,8 @@ Else
 End If
 
 ' Dynamic path resolution for Frontend
-If fso.FolderExists(scriptDir & "\newzambia\frontend") Then
-    frontendDir = scriptDir & "\newzambia\frontend"
+If fso.FolderExists(scriptDir & "\$repoName\frontend") Then
+    frontendDir = scriptDir & "\$repoName\frontend"
 ElseIf fso.FolderExists(scriptDir & "\frontend") Then
     frontendDir = scriptDir & "\frontend"
 ElseIf fso.FolderExists("$frontendFolder") Then
@@ -954,7 +1052,7 @@ $backupScriptContent = @"
 if (-not `$scriptDir) { `$scriptDir = "$baseFolder" }
 
 `$backupsFolder = Join-Path `$scriptDir "backups"
-`$backendBackupsFolder = Join-Path `$scriptDir "newzambia\backend\backups"
+`$backendBackupsFolder = Join-Path `$scriptDir "$repoName\backend\backups"
 
 if (-not (Test-Path `$backupsFolder)) {
     New-Item -ItemType Directory -Path `$backupsFolder -Force | Out-Null
@@ -1112,11 +1210,69 @@ Write-Host "  - Auto-start:       Executes automatically on Windows boot/login"
 Write-Host "  - Run manually:     Double-click '$vbsLauncher'"
 Write-Host "  - Stop servers:     Double-click '$stopVbs'"
 Write-Host "  - Run backup now:   Execute '$backupJobScript' in PowerShell"
-Write-Host "  - Dev terminal:     Run 'npm start' from $repoFolder"
+Write-Host "  - Commands:         .\deploy-windows.ps1 start | stop | status | update   (in $repoFolder)"
 Write-Host ""
 Write-Host "=============================================" -ForegroundColor Green
 Write-Host ""
-
-if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-    try { Read-Host "Press Enter to exit" } catch {}
 }
+
+# ---------------------------------------------------------------- run
+if ($Command -eq 'update' -and $NoPull) {
+  try { Complete-Update $OldProgram } catch { Die $_.Exception.Message }
+  exit 0
+}
+
+Write-Host "School ERP - $Command" -ForegroundColor White
+try {
+  switch ($Command) {
+    'install' {
+      if ((Test-Installed) -and -not $Reinstall) {
+        Ok "The ERP is already installed in $Root"
+        Write-Host '    Use  start  to start it, or  update  to get the newest version.'
+        Write-Host '    If the first installation did not finish, repeat it with:  .\deploy-windows.ps1 -Reinstall'
+        exit 0
+      }
+      if (-not (Test-IsAdmin)) {
+        Warn 'Windows will ask for Administrator rights. The installation continues in a new window.'
+        $again = "-NoProfile -NoExit -ExecutionPolicy Bypass -File `"$PSCommandPath`" install -Path `"$Root`""
+        if ($Reinstall) { $again += ' -Reinstall' }
+        Start-Process powershell -Verb RunAs -ArgumentList $again
+        exit 0
+      }
+      Stop-Processes
+      Install-App
+      Start-Process explorer.exe -ArgumentList "`"$(Join-Path (Split-Path -Parent $Root) 'Start_School_ERP.vbs')`""
+    }
+    'update'  { Need-Installed; Update-App; Finish }
+    'start'   {
+      Need-Installed
+      if ((Test-Backend) -and (Test-Frontend)) { Ok 'Already running' }
+      elseif (-not (Start-App)) { exit 1 }
+      Finish
+    }
+    'restart' { Need-Installed; if (-not (Start-App)) { exit 1 }; Finish }
+    'stop'    { Stop-App }
+    'status'  {
+      Need-Installed
+      if (Test-Backend)  { Ok "Server is running (port $BackendPort)" } else { Warn 'Server is not running' }
+      if (Test-Frontend) { Ok "ERP answers at http://localhost:$FrontendPort" } else { Warn 'ERP screens are not running' }
+      if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $Root '.git'))) {
+        Write-Host "    Version: $(Invoke-Git log -1 --format='%h, %cd, %s' --date=format:%d/%m/%Y)"
+      }
+    }
+    'logs'    {
+      if (-not (Test-Path (Join-Path $Logs '*.log'))) { Die 'There are no logs yet. They are written when the ERP is started with:  .\deploy-windows.ps1 restart' }
+      Write-Host "Logs are in $Logs (Ctrl+C to leave)"
+      Watch-Logs
+    }
+    'migrate' {
+      Need-Installed
+      $backup = Join-Path (Split-Path -Parent $Root) ('update_backups\' + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
+      New-Item -ItemType Directory -Force -Path $backup | Out-Null
+      Backup-Database (Join-Path $backup 'database.sql')
+      Stop-Processes
+      Invoke-Migrate
+      if (-not (Start-App)) { exit 1 }
+    }
+  }
+} catch { Die $_.Exception.Message }
