@@ -187,6 +187,21 @@ function Finish {
   Write-Host '  After a new push, update this computer with:  .\deploy-windows.ps1 update'
 }
 
+# Shows the end of every log, then each new line, until Ctrl+C.
+function Watch-Logs {
+  $shown = @{}
+  while ($true) {
+    foreach ($file in Get-ChildItem (Join-Path $Logs '*.log')) {
+      $lines = @(Get-Content $file.FullName -ErrorAction SilentlyContinue)
+      if (-not $shown.ContainsKey($file.Name)) { $shown[$file.Name] = [Math]::Max(0, $lines.Count - 40) }
+      if ($lines.Count -lt $shown[$file.Name]) { $shown[$file.Name] = 0 }   # the ERP was restarted
+      for ($i = $shown[$file.Name]; $i -lt $lines.Count; $i++) { Write-Host "[$($file.BaseName)] $($lines[$i])" }
+      $shown[$file.Name] = $lines.Count
+    }
+    Start-Sleep -Seconds 2
+  }
+}
+
 # ---------------------------------------------------------------- database
 function Backup-Database([string]$File) {
   $envFile = Join-Path $Root 'backend\.env'
@@ -1248,7 +1263,7 @@ try {
     'logs'    {
       if (-not (Test-Path (Join-Path $Logs '*.log'))) { Die 'There are no logs yet. They are written when the ERP is started with:  .\deploy-windows.ps1 restart' }
       Write-Host "Logs are in $Logs (Ctrl+C to leave)"
-      Get-Content (Join-Path $Logs '*.log') -Tail 40 -Wait
+      Watch-Logs
     }
     'migrate' {
       Need-Installed
