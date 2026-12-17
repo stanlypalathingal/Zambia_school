@@ -13,6 +13,7 @@ import {
 } from "../apis/api";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
+import { installmentLabel } from "../components/Fees/paymentLabel";
 import JSZip from "jszip";
 import DashboardSummary from "../components/DashboardSummary";
 import {
@@ -245,7 +246,7 @@ const Report = () => {
       `"${t.rollNo || '-'}"`,
       `"${t.standard || '-'}"`,
       `"${t.category}"`,
-      `"${(t.title || '').replace(/"/g, '""')}"`,
+      `"${installmentLabel(t.title).replace(/"/g, '""')}"`,
       t.amount.toFixed(2),
       `"${t.status}"`
     ]);
@@ -279,7 +280,7 @@ const Report = () => {
       String(t.rollNo || "-"),
       t.standard,
       t.category,
-      (t.title || "").substring(0, 30),
+      installmentLabel(t.title).substring(0, 30),
       `K ${t.amount.toFixed(2)}`
     ]);
 
@@ -752,8 +753,8 @@ const Report = () => {
               </div>
               <div className="txn-kpi-info">
                 <span className="txn-kpi-title">Tuition & Fees</span>
-                <span className="txn-kpi-value">K {((txnSummary.feesTotal || 0) + (txnSummary.inventoryTotal || 0)).toLocaleString()}</span>
-                <span className="txn-kpi-count">Installments, including payments for items</span>
+                <span className="txn-kpi-value">K {(txnSummary.feesTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-count">School fee installments</span>
               </div>
             </div>
 
@@ -763,9 +764,9 @@ const Report = () => {
                 <ShoppingBag size={24} color="#b45309" />
               </div>
               <div className="txn-kpi-info">
-                <span className="txn-kpi-title">Items Issued (Charges)</span>
-                <span className="txn-kpi-value">K {(txnSummary.itemsIssuedTotal || 0).toLocaleString()}</span>
-                <span className="txn-kpi-count">Not added to Total Collections</span>
+                <span className="txn-kpi-title">Payments for Items</span>
+                <span className="txn-kpi-value">K {(txnSummary.inventoryTotal || 0).toLocaleString()}</span>
+                <span className="txn-kpi-count">Items given out: K {(txnSummary.itemsIssuedTotal || 0).toLocaleString()} (charges)</span>
               </div>
             </div>
 
@@ -860,7 +861,7 @@ const Report = () => {
                               {item.category}
                             </span>
                           </td>
-                          <td>{item.title}</td>
+                          <td>{installmentLabel(item.title)}</td>
                           <td style={{ textAlign: "right", fontWeight: "700", color: "#1e293b" }}>
                             K {item.amount.toFixed(2)}
                           </td>

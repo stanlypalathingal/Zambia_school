@@ -6,6 +6,7 @@ const ExcelJS = require("exceljs");
 
 const path = require("path");
 const prisma = new PrismaClient();
+const { paymentKind, getPaymentHeads, LUNCH_TITLE, BUS_TITLE } = require("../utils/paymentHeads");
 
 const formatMoney = (val) => (typeof val === 'number' ? val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : val);
 
@@ -122,6 +123,7 @@ router.get("/fees/details", async (req, res) => {
               inventory: {
                 select: {
                   itemName: true,
+                  size: true,
                   gender: true,
                   price: true,
                 },
@@ -154,6 +156,7 @@ router.get("/fees/details", async (req, res) => {
       const formatted = {
         ...result,
         standardTotalFees,
+        paymentHeads: getPaymentHeads(result, standardTotalFees),
         lunchPriceFormatted: formatMoney(result.lunchPrice ?? 700),
         busPriceFormatted: formatMoney(result.busPrice),
         fees: result.fees.map(f => ({
@@ -353,6 +356,64 @@ router.get("/fees/details", async (req, res) => {
 
 
 
+  // Record one visit to the counter: school fees, lunch, bus and items, each with its own amount.
+  // Either every line is saved or none.
+  router.post("/fees/payments", async (req, res) => {
+    const studentId = parseInt(req.body.studentId);
+    const { amountDate, lines } = req.body;
+    if (!studentId || !/^\d{4}-\d{2}-\d{2}$/.test(amountDate || "") || !Array.isArray(lines) || lines.length === 0) {
+      return res.status(400).json({ error: "Enter the payment date and at least one amount." });
+    }
+    const refuse = (message) => Object.assign(new Error(message), { refused: true });
+
+    try {
+      const saved = await prisma.$transaction(async (tx) => {
+        // Lock the student, so that a double click cannot record the same payment twice.
+        await tx.$queryRaw`SELECT id FROM "Student" WHERE id = ${studentId} FOR UPDATE`;
+        const student = await tx.student.findFirst({
+          where: { id: studentId, college: req.college },
+          include: { fees: { orderBy: { id: "asc" } }, studentInventory: { include: { inventory: true } } }
+        });
+        if (!student) throw refuse("Student not found");
+        const standardData = await tx.standards.findFirst({ where: { std: student.standard, college: req.college } });
+        const heads = getPaymentHeads(student, standardData?.totalFees || 0);
+
+        const seen = new Set();
+        const data = lines.map((line) => {
+          const head = heads.find((h) => h.key === line.key);
+          const amount = Math.round(Number(line.amount) * 100) / 100;
+          if (!head || seen.has(line.key)) throw refuse("The fees of this student have changed. Search the student again.");
+          seen.add(line.key);
+          if (!(amount > 0)) throw refuse(`Enter a valid amount for ${head.label}.`);
+          if (amount > head.due + 0.001) {
+            throw refuse(`${head.label}: K ${amount.toFixed(2)} is more than the K ${head.due.toFixed(2)} still due.`);
+          }
+          let title = { lunch: LUNCH_TITLE, bus: BUS_TITLE }[head.key] || head.key;
+          if (head.key === "school") {
+            title = String(line.installment || "").trim();
+            if (!title || paymentKind(title) !== "school") throw refuse("Select the installment for the school fees.");
+            if (student.fees.some((f) => f.title === title)) throw refuse(`The ${title} installment is already recorded.`);
+          }
+          return {
+            title,
+            amount,
+            amountDate: new Date(`${amountDate}T00:00:00.000Z`),
+            admissionDate: student.fees[0]?.admissionDate || new Date(),
+            studentId,
+            college: req.college
+          };
+        });
+        await tx.fee.createMany({ data });
+        return data;
+      });
+      res.status(201).json({ count: saved.length, total: saved.reduce((sum, p) => sum + p.amount, 0) });
+    } catch (error) {
+      if (error.refused) return res.status(400).json({ error: error.message });
+      console.error("Error recording payment:", error);
+      res.status(500).json({ error: "The payment could not be saved." });
+    }
+  });
+
   router.get("/downloadfeedata", async (req, res) => {
     try {
       const session = req.session;
@@ -394,18 +455,23 @@ router.get("/fees/details", async (req, res) => {
         { header: "Total Paid", key: "totalPaid", width: 15 },
         { header: "Remaining Balance", key: "remainingBalance", width: 18 },
         { header: "Scholarship", key: "scholarship", width: 15 },
-        { header: "Remark", key: "remark", width: 25 }
+        { header: "Remark", key: "remark", width: 25 },
+        { header: "Lunch / Meals Paid", key: "lunchPaid", width: 18 },
+        { header: "Bus / Transport Paid", key: "busPaid", width: 18 },
+        { header: "Items Paid", key: "itemsPaid", width: 15 }
       ];
 
       students.forEach((s) => {
         const stdFee = stdFeeMap.get(s.standard) || 0;
-        const tuitionPaid = (s.fees || []).reduce((sum, f) => sum + (f.amount || 0), 0);
+        const paidFor = { school: 0, lunch: 0, bus: 0, item: 0 };
+        (s.fees || []).forEach((f) => { paidFor[paymentKind(f.title)] += f.amount || 0; });
+        const tuitionPaid = paidFor.school;
         const lunchFee = s.lunchAccepted ? (s.lunchPrice || s.lunchFee || 0) : 0;
         const busFee = s.busAccepted ? (s.busPrice || s.busFee || 0) : 0;
         const inventoryFee = (s.studentInventory || []).reduce((sum, si) => sum + (si.totalPrice || 0), 0);
 
         const grandTotal = stdFee + lunchFee + busFee + inventoryFee;
-        const totalPaid = tuitionPaid;
+        const totalPaid = paidFor.school + paidFor.lunch + paidFor.bus + paidFor.item;
         const remainingBalance = Math.max(0, grandTotal - totalPaid);
 
         worksheet.addRow({
@@ -423,7 +489,10 @@ router.get("/fees/details", async (req, res) => {
           totalPaid: totalPaid,
           remainingBalance: remainingBalance,
           scholarship: s.scholarshipApplied ? "Yes" : "No",
-          remark: s.remark || ""
+          remark: s.remark || "",
+          lunchPaid: paidFor.lunch,
+          busPaid: paidFor.bus,
+          itemsPaid: paidFor.item
         });
       });
 
@@ -477,11 +546,7 @@ router.get("/fees/details", async (req, res) => {
       const newestFirst = (a, b) => new Date(b.date) - new Date(a.date);
 
       const payments = feesList.map((f) => {
-        const title = (f.title || "").toLowerCase();
-        let cat = "Fees";
-        if (title.includes("lunch") || title.includes("meal")) cat = "Lunch";
-        else if (title.includes("bus") || title.includes("transport")) cat = "Bus Transport";
-        else if (/inventory|uniform|book|jersey/.test(title)) cat = "Inventory";
+        const cat = { school: "Fees", lunch: "Lunch", bus: "Bus Transport", item: "Inventory" }[paymentKind(f.title)];
         return {
           id: `fee-${f.id}`,
           refNo: `TXN-FEE-${String(f.id).padStart(4, '0')}`,

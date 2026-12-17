@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from "react";
 import axios from "axios";
-import { fetchStudentFees, addFeeInstallment, fetchCategories, fetchStandardsByCategory, getAllStandards } from "../apis/api";
+import { fetchStudentFees, fetchCategories, fetchStandardsByCategory, getAllStandards } from "../apis/api";
 import "../styles/fee.css";
 import FeeReicpts from "../components/Fees/FeeReicpts";
 import DownloadFee from "../components/Fees/DownloadFee";
 import UploadFee from "../components/Fees/UploadFee";
+import PaymentForm, { PaymentHead } from "../components/Fees/PaymentForm";
+import { installmentLabel } from "../components/Fees/paymentLabel";
 import { useRecoilValue } from "recoil";
 import { installmentArr, standardList } from "../store/store";
 
@@ -32,6 +34,7 @@ interface Student {
   busFee?: number;
   busPrice?: number;
   fees: Fee[];
+  paymentHeads?: PaymentHead[];
 }
 
 const Fees: React.FC = () => {
@@ -45,17 +48,29 @@ const Fees: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const standards = useRecoilValue(standardList);
   const [divisionList, setDivisionList] = useState<string[]>([]);
-  const [newInstallment, setNewInstallment] = useState<Fee>({
-    title: "",
-    amount: 0,
-    amountDate: "",
-    admissionDate: ""
-  });
+  // Goes up each time the student is read from the server, so items and payments are read again too.
+  const [loadCount, setLoadCount] = useState(0);
+  // Meals, bus or items were changed on this page but not saved yet.
+  const [unsaved, setUnsaved] = useState(false);
   const defaultInstallments = ['1st', '2nd', '3rd', '4th', '5th'];
   const recoilInstallments = useRecoilValue(installmentArr);
   const [installmentArray] = useState<string[]>(recoilInstallments && recoilInstallments.length > 0 ? recoilInstallments : defaultInstallments);
   const [availableInventory, setAvailableInventory] = useState<any[]>([]);
-  const [selectedInventoryItems, setSelectedInventoryItems] = useState<Record<number, { selected: boolean; quantity: number; price?: number; id?: number }>>({});
+  type SelectedItem = { selected: boolean; quantity: number; price?: number; id?: number; savedQuantity?: number; savedPrice?: number };
+  const [selectedInventoryItems, setSelectedInventoryItems] = useState<Record<number, SelectedItem>>({});
+  const editItems: typeof setSelectedInventoryItems = (change) => {
+    setUnsaved(true);
+    setSelectedInventoryItems(change);
+  };
+  const editServices: typeof setStudent = (change) => {
+    setUnsaved(true);
+    setStudent(change);
+  };
+  const showStudent = (data: Student) => {
+    setStudent(data);
+    setUnsaved(false);
+    setLoadCount((n) => n + 1);
+  };
   const [standardBaseFee, setStandardBaseFee] = useState<number>(0);
 
   const [suggestions, setSuggestions] = useState<any[]>([]);
@@ -101,17 +116,19 @@ const Fees: React.FC = () => {
       if (student && student.id) {
         try {
           const resp = await axios.get(`http://${window.location.hostname}:5000/student-inventory/${student.id}`);
-          const initialMap: Record<number, { selected: boolean; quantity: number; price?: number; id?: number }> = {};
+          const initialMap: Record<number, SelectedItem> = {};
           (resp.data || []).forEach((si: any) => {
             const qty = si.quantityPurchased || 1;
             const unitP = si.totalPrice !== undefined && si.totalPrice !== null
               ? (qty > 0 ? si.totalPrice / qty : si.totalPrice)
               : (si.inventory?.price || 0);
             initialMap[si.inventoryId] = {
-              selected: false,
+              selected: true, // already given to this student
               quantity: qty,
               price: unitP,
-              id: si.id
+              id: si.id,
+              savedQuantity: qty,
+              savedPrice: unitP
             };
           });
           setSelectedInventoryItems(initialMap);
@@ -123,7 +140,7 @@ const Fees: React.FC = () => {
       }
     }
     loadStudentInventory();
-  }, [student?.id]);
+  }, [student?.id, loadCount]);
 
   useEffect(() => {
     if (student?.standard) {
@@ -167,7 +184,7 @@ const Fees: React.FC = () => {
     try {
       const res = await fetchStudentFees(item.standard, String(item.rollNo), item.fullName);
       if (res.data && !res.data.error) {
-        setStudent(res.data);
+        showStudent(res.data);
       } else {
         setStudent(null);
       }
@@ -198,7 +215,7 @@ const Fees: React.FC = () => {
       const res = await fetchStudentFees(standard, rollNo, studentName);
 
       if (res.data && !res.data.error) {
-        setStudent(res.data);
+        showStudent(res.data);
       } else {
         setStudent(null);
         alert("Student does not exist");
@@ -211,17 +228,37 @@ const Fees: React.FC = () => {
     }
   };
 
+  // Reads the shown student again. Not a new search: that could find another child with a similar name.
+  const reload = async () => {
+    if (!student) return;
+    try {
+      const res = await fetchStudentFees(student.standard, String(student.rollNo), "");
+      if (res.data && res.data.id === student.id) showStudent(res.data);
+    } catch (error) {
+      console.error("Error reading the student again", error);
+      alert("Saved, but the page could not be refreshed. Please search the student again.");
+    }
+  };
+
   const clearForm = () => {
     setStandard("");
     setRollNo("");
     setStudentName("");
     setSelectedCategory("");
     setStudent(null);
+    setUnsaved(false);
     setSelectedInventoryItems({});
   };
 
   const handleSaveFeeServices = async () => {
     if (!student) return;
+    const removed = availableInventory.filter((item) => {
+      const sel = selectedInventoryItems[item.id];
+      return sel?.id && (!sel.selected || sel.quantity <= 0);
+    });
+    if (removed.length > 0 && !window.confirm(
+      `This takes back from ${student.fullName}: ${removed.map((i) => i.itemName).join(", ")}. The charge is removed and the stock goes up again. Continue?`
+    )) return;
     try {
       const lFee = (student as any).lunchFee !== undefined ? (student as any).lunchFee : ((student as any).lunchPrice || 0);
       const bFee = (student as any).busFee !== undefined ? (student as any).busFee : ((student as any).busPrice || 0);
@@ -243,6 +280,7 @@ const Fees: React.FC = () => {
         const sel = selectedInventoryItems[item.id];
         if (sel?.selected && sel.quantity > 0) {
           const itemPrice = sel.price !== undefined ? sel.price : (item.price || 0);
+          if (sel.id && sel.quantity === sel.savedQuantity && itemPrice === sel.savedPrice) continue;
           await axios.post(`http://${window.location.hostname}:5000/student-inventory`, {
             studentId: student.id,
             inventoryId: item.id,
@@ -251,14 +289,14 @@ const Fees: React.FC = () => {
             customTotalPrice: sel.quantity * itemPrice
           });
         } else if ((!sel?.selected || sel.quantity <= 0) && sel?.id) {
-          try {
-            await axios.delete(`http://${window.location.hostname}:5000/student-inventory/${sel.id}`);
-          } catch (err) {}
+          await axios.delete(`http://${window.location.hostname}:5000/student-inventory/${sel.id}`);
         }
       }
 
+      const stock = await axios.get(`http://${window.location.hostname}:5000/inventory`);
+      setAvailableInventory(stock.data || []);
       alert("Fee options & inventory items saved successfully!");
-      await search();
+      await reload();
     } catch (error: any) {
       console.error("Error updating fee options:", error);
       const errMsg = error?.response?.data?.message || error?.response?.data?.error || "Failed to update fee options";
@@ -288,80 +326,6 @@ const Fees: React.FC = () => {
   const combinedTotalFees = standardFee + totalOtherCharges;
   const totalPaid = (student?.fees || []).reduce((sum, f) => sum + (parseFloat(f.amount?.toString() || '0') || 0), 0);
   const remainingFees = Math.max(0, combinedTotalFees - totalPaid);
-
-  const handleAddInstallmentChange = async (
-    e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>
-  ) => {
-    const { name, value } = e.target;
-    setNewInstallment((prev) => ({
-      ...prev,
-      [name]: value,
-    }));
-  };
-
-  const addInstallment = async () => {
-    if (!student) {
-      alert("No student data available.");
-      return;
-    }
-
-    if (!newInstallment.title) {
-      alert("Please select an installment type.");
-      return;
-    }
-
-    const amountVal = parseFloat(newInstallment.amount.toString());
-    if (isNaN(amountVal) || amountVal <= 0) {
-      alert("Please enter a valid installment amount greater than 0.");
-      return;
-    }
-
-    if (amountVal > (remainingFees + 0.01)) {
-      alert(`Installment amount (K ${amountVal.toFixed(2)}) cannot exceed the remaining balance of K ${remainingFees.toFixed(2)}.`);
-      return;
-    }
-
-    const updatedInstallment = {
-      ...newInstallment,
-      amount: amountVal,
-      amountDate: newInstallment.amountDate || new Date().toISOString().split('T')[0],
-      admissionDate: student.fees?.[0]?.admissionDate ?? new Date(),
-      studentId: student.id,
-    };
-    
-    try {
-      let check = false;
-      (student.fees || []).forEach((e: any) => {
-        if (e.title === updatedInstallment.title) {
-          check = true;
-        }
-      });
-      
-      if (check) {
-        alert(`Installment type "${updatedInstallment.title}" already exists for this student.`);
-        return;
-      }
-
-      const res = await addFeeInstallment(updatedInstallment);
-
-      if (res.data && !res.data.error) {
-        alert(`Installment of K ${amountVal.toFixed(2)} added successfully!`);
-        setNewInstallment({
-          title: "",
-          amount: 0,
-          amountDate: "",
-          admissionDate: ""
-        });
-        await search();
-      } else {
-        alert("Failed to add installment: " + (res.data?.error || "Unknown error"));
-      }
-    } catch (error: any) {
-      console.error("Error adding installment", error);
-      const errMsg = error?.response?.data?.error || error?.message || "An error occurred while adding installment.";
-      alert(`Error: ${errMsg}`);
-    }
-  };
 
   return (
     <div>
@@ -567,15 +531,15 @@ const Fees: React.FC = () => {
               </div>
             </div>
 
-            <h4 style={{ margin: "16px 0 10px 0", borderTop: "1px solid #cbd5e1", paddingTop: "12px", color: "#334155" }}>Fee Installments History:</h4>
+            <h4 style={{ margin: "16px 0 10px 0", borderTop: "1px solid #cbd5e1", paddingTop: "12px", color: "#334155" }}>Payments History:</h4>
             {(student.fees || []).length === 0 ? (
               <p style={{ color: "#64748b", fontSize: "14px", fontStyle: "italic", margin: "8px 0" }}>
-                No installments recorded yet. You can add the first installment below.
+                No payments recorded yet. You can record the first payment below.
               </p>
             ) : (
               (student.fees || []).map((fee, index) => (
                 <div key={index} style={{ marginBottom: '10px', padding: '15px' , backgroundColor:"#f1f5f9", borderRadius: "6px", border:"1px solid #cbd5e1" }}>
-                  <h4 style={{ margin: "0 0 6px 0", color: "#1e293b" }}>{fee.title}</h4>
+                  <h4 style={{ margin: "0 0 6px 0", color: "#1e293b" }}>{installmentLabel(fee.title)}</h4>
                   <p style={{ margin: "2px 0", fontWeight: 600, color: "#0f172a" }}>Amount Paid: K {parseFloat(fee.amount?.toString() || '0').toFixed(2)}</p>
                   <p style={{ margin: "2px 0", color: "#64748b", fontSize: "13px" }}>Payment Date: {formatDateForInput(fee.amountDate)}</p>
                   <p style={{ margin: "2px 0", color: "#64748b", fontSize: "13px" }}>Admission Date: {formatDateForInput(fee.admissionDate)}</p>
@@ -594,7 +558,7 @@ const Fees: React.FC = () => {
                   name="scholarshipApplied"
                   checked={student.scholarshipApplied || false}
                   onChange={(e) =>
-                    setStudent((prev) => prev ? { ...prev, scholarshipApplied: e.target.checked } : null)
+                    editServices((prev) => prev ? { ...prev, scholarshipApplied: e.target.checked } : null)
                   }
                 />
                 Scholarship Applied
@@ -610,7 +574,7 @@ const Fees: React.FC = () => {
                   placeholder="Enter scholarship remark"
                   value={student.remark || ""}
                   onChange={(e) =>
-                    setStudent((prev) => prev ? { ...prev, remark: e.target.value } : null)
+                    editServices((prev) => prev ? { ...prev, remark: e.target.value } : null)
                   }
                 />
               </div>
@@ -623,7 +587,7 @@ const Fees: React.FC = () => {
                   name="lunchAccepted"
                   checked={student.lunchAccepted || false}
                   onChange={(e) =>
-                    setStudent((prev: any) => prev ? { ...prev, lunchAccepted: e.target.checked } : null)
+                    editServices((prev: any) => prev ? { ...prev, lunchAccepted: e.target.checked } : null)
                   }
                 />
                 Accept Meals / School Lunch
@@ -640,7 +604,7 @@ const Fees: React.FC = () => {
                   value={(student as any).lunchFee !== undefined ? (student as any).lunchFee : ((student as any).lunchPrice || "")}
                   onChange={(e) => {
                     const val = e.target.value === "" ? 0 : parseFloat(e.target.value);
-                    setStudent((prev: any) => prev ? { ...prev, lunchFee: val, lunchPrice: val } : null);
+                    editServices((prev: any) => prev ? { ...prev, lunchFee: val, lunchPrice: val } : null);
                   }}
                 />
               </div>
@@ -653,7 +617,7 @@ const Fees: React.FC = () => {
                   name="busAccepted"
                   checked={student.busAccepted || false}
                   onChange={(e) =>
-                    setStudent((prev: any) => prev ? { ...prev, busAccepted: e.target.checked } : null)
+                    editServices((prev: any) => prev ? { ...prev, busAccepted: e.target.checked } : null)
                   }
                 />
                 Accept Bus Service
@@ -673,7 +637,7 @@ const Fees: React.FC = () => {
                   value={(student as any).busFee !== undefined ? (student as any).busFee : ((student as any).busPrice || "")}
                   onChange={(e) => {
                     const val = e.target.value === "" ? 0 : parseFloat(e.target.value);
-                    setStudent((prev: any) => prev ? { ...prev, busFee: val, busPrice: val } : null);
+                    editServices((prev: any) => prev ? { ...prev, busFee: val, busPrice: val } : null);
                   }}
                   style={{ maxWidth: '400px' }}
                 />
@@ -693,7 +657,9 @@ const Fees: React.FC = () => {
                     const sel = selectedInventoryItems[item.id];
                     const rawQty = item.quantity;
                     const stockQty = (rawQty !== null && rawQty !== undefined && rawQty !== "") ? Number(rawQty) : 0;
-                    const isOutOfStock = stockQty <= 0;
+                    const owned = sel?.id ? (sel.savedQuantity || 0) : 0;
+                    const available = stockQty + owned; // what this student already has can stay
+                    const isOutOfStock = available <= 0;
                     const isSelected = !isOutOfStock && (sel?.selected || false);
                     const qty = sel?.quantity !== undefined ? sel.quantity : 1;
                     const itemPrice = sel?.price !== undefined ? sel.price : (item.price || 0);
@@ -720,7 +686,7 @@ const Fees: React.FC = () => {
                                   return;
                                 }
                                 const checked = e.target.checked;
-                                setSelectedInventoryItems(prev => ({
+                                editItems(prev => ({
                                   ...prev,
                                   [item.id]: {
                                     ...prev[item.id],
@@ -736,6 +702,11 @@ const Fees: React.FC = () => {
                             <span style={{ fontSize: '13px', fontWeight: 500, color: '#2563eb', backgroundColor: '#dbeafe', padding: '2px 8px', borderRadius: '4px' }}>
                               Default: K {(item.price || 0).toFixed(2)} / item
                             </span>
+                            {owned > 0 && (
+                              <span style={{ fontSize: '12px', fontWeight: 700, color: '#1e40af', backgroundColor: '#dbeafe', padding: '2px 8px', borderRadius: '4px' }}>
+                                Given: {owned}
+                              </span>
+                            )}
                             {isOutOfStock ? (
                               <span style={{ fontSize: '12px', fontWeight: 700, color: '#dc2626', backgroundColor: '#fee2e2', border: '1px solid #fca5a5', padding: '2px 8px', borderRadius: '4px' }}>
                                 Out of Stock (0 quantity in stock)
@@ -756,16 +727,16 @@ const Fees: React.FC = () => {
                                 <input
                                   type="number"
                                   min="1"
-                                  max={stockQty}
+                                  max={available}
                                   value={qty}
                                   onChange={(e) => {
                                     const val = parseInt(e.target.value) || 1;
                                     let newQty = Math.max(1, val);
-                                    if (newQty > stockQty) {
-                                      alert(`Cannot request ${newQty} items. Only ${stockQty} in stock.`);
-                                      newQty = stockQty;
+                                    if (newQty > available) {
+                                      alert(`Cannot request ${newQty} items. Only ${available} available for this student.`);
+                                      newQty = available;
                                     }
-                                    setSelectedInventoryItems(prev => ({
+                                    editItems(prev => ({
                                       ...prev,
                                       [item.id]: {
                                         ...prev[item.id],
@@ -778,7 +749,7 @@ const Fees: React.FC = () => {
                                     width: '80px',
                                     padding: '6px 10px',
                                     borderRadius: '6px',
-                                    border: qty > stockQty ? '1px solid #dc2626' : '1px solid #3b82f6',
+                                    border: qty > available ? '1px solid #dc2626' : '1px solid #3b82f6',
                                     fontWeight: 600,
                                     fontSize: '14px',
                                     textAlign: 'center',
@@ -798,7 +769,7 @@ const Fees: React.FC = () => {
                                   value={itemPrice}
                                   onChange={(e) => {
                                     const newPrice = e.target.value === "" ? 0 : parseFloat(e.target.value);
-                                    setSelectedInventoryItems(prev => ({
+                                    editItems(prev => ({
                                       ...prev,
                                       [item.id]: {
                                         ...prev[item.id],
@@ -842,90 +813,17 @@ const Fees: React.FC = () => {
           </div>
 
           <div className="fee-container">
-            <h2>Add New Installment</h2>
-
-            {/* Remaining balance notice banner */}
-            <div style={{
-              padding: '12px 16px',
-              borderRadius: '6px',
-              marginBottom: '16px',
-              backgroundColor: remainingFees <= 0 ? '#ecfdf5' : '#eff6ff',
-              border: `1px solid ${remainingFees <= 0 ? '#a7f3d0' : '#bfdbfe'}`
-            }}>
-              {remainingFees <= 0 ? (
-                <div style={{ color: '#065f46', fontWeight: 600 }}>
-                  ✓ All fees are fully paid! There is no remaining balance (Combined Total: K {combinedTotalFees.toFixed(2)}, Paid: K {totalPaid.toFixed(2)}).
-                </div>
-              ) : (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                  <span style={{ color: '#1e40af', fontWeight: 600 }}>
-                    Remaining Balance to Pay: <span style={{ color: '#b91c1c', fontSize: '16px', fontWeight: 800 }}>K {remainingFees.toFixed(2)}</span>
-                  </span>
-                  <span style={{ fontSize: '13px', color: '#475569' }}>
-                    Combined Total: K {combinedTotalFees.toFixed(2)} | Paid: K {totalPaid.toFixed(2)}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label>Installment Type</label>
-              <select
-                name="title"
-                value={newInstallment.title}
-                onChange={handleAddInstallmentChange}
-                disabled={remainingFees <= 0}
-              >
-                <option value="">Select installment type</option>
-                {(installmentArray.length > 0 ? installmentArray : defaultInstallments).map((ele, id) => (
-                  <option key={id} value={ele}>{ele}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label>Amount (K) {remainingFees > 0 && <span style={{ fontSize: '12px', color: '#64748b' }}>(Max allowed: K {remainingFees.toFixed(2)})</span>}</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                max={remainingFees}
-                name="amount"
-                className="FeeInput"
-                placeholder={remainingFees <= 0 ? "Fully paid" : `Enter amount (<= ${remainingFees.toFixed(2)})`}
-                value={newInstallment.amount || ""}
-                onChange={handleAddInstallmentChange}
-                disabled={remainingFees <= 0}
-              />
-              {Number(newInstallment.amount) > (remainingFees + 0.01) && (
-                <p style={{ color: '#dc2626', fontSize: '12px', fontWeight: 600, marginTop: '4px' }}>
-                  ⚠ Amount cannot exceed remaining balance of K {remainingFees.toFixed(2)}
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label>Amount Date</label>
-              <input
-                type="date"
-                name="amountDate"
-                className="FeeInput"
-                value={newInstallment.amountDate}
-                onChange={handleAddInstallmentChange}
-                disabled={remainingFees <= 0}
-              />
-            </div>
-
-            <button 
-              onClick={addInstallment}
-              disabled={remainingFees <= 0 || Number(newInstallment.amount) > (remainingFees + 0.01)}
-              style={{
-                opacity: (remainingFees <= 0 || Number(newInstallment.amount) > (remainingFees + 0.01)) ? 0.6 : 1,
-                cursor: (remainingFees <= 0 || Number(newInstallment.amount) > (remainingFees + 0.01)) ? 'not-allowed' : 'pointer'
-              }}
-            >
-              Add Installment
-            </button>
+            <h2>Record a Payment</h2>
+            <p style={{ margin: "0 0 14px", color: "#475569" }}>Enter an amount for each part the parent is paying for now. They are saved together.</p>
+            <PaymentForm
+              key={`${student.id}-${loadCount}`}
+              studentId={student.id}
+              heads={student.paymentHeads || []}
+              installments={installmentArray.length > 0 ? installmentArray : defaultInstallments}
+              usedTitles={(student.fees || []).map((f) => f.title)}
+              unsaved={unsaved}
+              onSaved={reload}
+            />
           </div>
 
           <div className="fee-container">

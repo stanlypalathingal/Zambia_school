@@ -1,9 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useState } from "react";
-import { Packer } from "docx";
-import { saveAs } from "file-saver";
 import { feetable, getInstitutionNameAndLogo } from "../../apis/api";
-import { buildFeeReceiptDocument } from "./feeReceiptDocument";
+import { buildFeeReceiptPdf } from "./feeReceiptPdf";
 
 const FeeReicpts = ({ id , name } : {id : number ,name : any}) => {
 
@@ -12,7 +10,7 @@ const FeeReicpts = ({ id , name } : {id : number ,name : any}) => {
   const fetchFeeData = async () => {
     try {
       const { data: allFeesData } = await feetable(id, '');
-      await generateWordDocument(allFeesData[0]);
+      createReceipt(allFeesData[0]);
     } catch (error) {
       console.error(error);
       alert("The receipt could not be created. Please try again.");
@@ -38,11 +36,10 @@ const FeeReicpts = ({ id , name } : {id : number ,name : any}) => {
     fetchInstituteName();
   }, []);
 
-  const generateWordDocument = async (data: any) => {
+  const createReceipt = (data: any) => {
     const schoolName = sName && sName !== 'School' ? sName : "ST.VINCENT PALLOTTI SCHOOL ZAMBIA";
-    const doc = buildFeeReceiptDocument(data, name, schoolName, sAddress || "WESTWOOD, LUSAKA, ZAMBIA");
-    const blob = await Packer.toBlob(doc);
-    saveAs(blob, `${name}_fee_receipt_${new Date().getFullYear()}.docx`);
+    buildFeeReceiptPdf(data, name, schoolName, sAddress || "WESTWOOD, LUSAKA, ZAMBIA")
+      .save(`${name}_fee_receipt_${new Date().getFullYear()}.pdf`);
   };
 
   return (
