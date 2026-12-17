@@ -1,4 +1,6 @@
 node_modules
 backups/
 backend/backups/
-dist/
+
+# Logs of deploy-windows.ps1
+.run/

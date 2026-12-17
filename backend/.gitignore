@@ -5,3 +5,6 @@ uploads
 
 # Administrator login for /admin (created on the school PC)
 admin_credentials.json
+
+# Written by the running ERP
+session_store.json

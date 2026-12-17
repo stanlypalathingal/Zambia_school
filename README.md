@@ -1,23 +1,39 @@
 # Zambia School ERP System
 
-Runs on one Windows computer in the school and needs no internet in daily use.
+Runs on one Windows computer in the school. Daily use needs no internet; only a new installation
+and an update do.
 
-## Install or update the school computer
+## Commands
 
-1. Copy `zambia_install.ps1` (the file made by `build_installer.ps1`) to the computer.
-2. Open PowerShell in that folder and run:
+Open PowerShell in the project folder (`C:\school_erp\newzambia`). The commands are the same as for
+the feedback portal. Once per PowerShell window:
 
 ```
-powershell -ExecutionPolicy Bypass -File .\zambia_install.ps1
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
-- **ERP already installed:** it backs up the database, replaces the program files and restarts the ERP.
-  No internet is needed. Students, fees, photos, users and passwords are not touched. If the new
-  version does not start, the old one is put back. Backups are in `C:\school_erp\update_backups`.
-- **New computer:** type `NEW` when asked. Internet is needed once, for Node.js, PostgreSQL and the packages.
+| Command | What it does |
+|---|---|
+| `.\deploy-windows.ps1 start` | start the ERP |
+| `.\deploy-windows.ps1 stop` / `restart` | stop / restart it |
+| `.\deploy-windows.ps1 status` | is it running, and which version |
+| `.\deploy-windows.ps1 logs` | watch the logs |
+| `.\deploy-windows.ps1 update` | make the computer the same as `main` on GitHub |
+| `.\deploy-windows.ps1 migrate` | apply database structure changes only |
+| `.\deploy-windows.ps1` | install on a new computer |
 
-After the first update or installation, open `http://localhost:5173/admin` and choose the administrator
-name and password.
+`update` first backs up the database and the old program to `C:\school_erp\update_backups`. Students,
+fees, photos, users and passwords are not touched. Program files that were changed by hand on the
+computer are replaced (copies stay in the backup). If the new version does not start, the old one is
+put back.
+
+The repository is private, so the computer must be signed in to a GitHub account that can open it.
+Git opens a sign-in window the first time.
+
+## New computer
+
+Copy only `deploy-windows.ps1` to it and run it. It installs Git, Node.js, PostgreSQL and the packages,
+gets the program from GitHub and starts the ERP at every Windows login.
 
 ## Addresses
 
@@ -25,7 +41,3 @@ name and password.
 - Administrator page, the only place where a student can be deleted: `http://localhost:5173/admin`
 
 Forgotten administrator password: delete `backend\admin_credentials.json` and open `/admin` again.
-
-## Make a new version
-
-Commit the changes, then run `build_installer.ps1`. The file for the school is `dist\zambia_install.ps1`.

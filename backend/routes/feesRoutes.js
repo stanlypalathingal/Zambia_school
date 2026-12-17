@@ -193,6 +193,7 @@ router.get("/fees/details", async (req, res) => {
           fullName: true,
           rollNo: true,
           standard: true,
+          session: true,
           scholarshipApplied: true,
           remark: true,
           lunchAccepted: true,
@@ -203,6 +204,7 @@ router.get("/fees/details", async (req, res) => {
           fees: {
             // no `title` filter — frontend provides `standard` or `id` to select student
             where: {},
+            orderBy: [{ amountDate: "asc" }, { id: "asc" }],
             select: {
               title: true,
               amount: true,
@@ -211,10 +213,12 @@ router.get("/fees/details", async (req, res) => {
             },
           },
           studentInventory: {
+            orderBy: { id: "asc" },
             select: {
               inventory: {
                 select: {
                   itemName: true,
+                  size: true,
                   gender: true,
                   price: true,
                 },
