@@ -1,0 +1,22 @@
+.payment-form .payment-table-wrap { overflow-x: auto; }
+.payment-form table { width: 100%; margin: 0 0 16px; border-collapse: collapse; background: #fff; border: 1px solid #cbd5e1; }
+.payment-form th, .payment-form td { padding: 10px 12px; border: 0; border-bottom: 1px solid #e2e8f0; background: none; color: #1e293b; font-size: 15px; text-align: left; vertical-align: middle; }
+.payment-form th { background: #f1f5f9; font-size: 13px; color: #475569; }
+.payment-form .num { text-align: right; white-space: nowrap; }
+.payment-form .due { color: #b91c1c; font-weight: 700; }
+.payment-form tfoot td { border-bottom: 0; background: #f8fafc; font-weight: 700; }
+.payment-form select { display: block; width: 170px; height: 34px; margin: 6px 0 0; padding: 0 8px; font-size: 14px; }
+.payment-form .pay-now { display: flex; align-items: center; gap: 8px; }
+.payment-form .pay-now input { width: 120px; height: 38px; margin: 0; padding: 0 10px; box-sizing: border-box; }
+.payment-form .pay-now .full { width: auto; height: 38px; margin: 0; padding: 0 12px; font-size: 13px; }
+.payment-form .paid-label { color: #166534; font-weight: 700; }
+.payment-form small { display: block; margin-top: 4px; color: #64748b; }
+.payment-form small.bad { color: #b91c1c; font-weight: 600; }
+.payment-form .payment-note, .payment-form .payment-done { margin-bottom: 14px; padding: 10px 14px; border-radius: 6px; border: 1px solid #fcd34d; background: #fffbeb; color: #78350f; }
+.payment-form .payment-note.bad { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+.payment-form .payment-done { border-color: #a7f3d0; background: #ecfdf5; color: #065f46; font-weight: 600; }
+.payment-form .payment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.payment-form .payment-actions label { margin: 0; }
+.payment-form .payment-actions input { width: 170px; height: 40px; margin: 0; padding: 0 10px; box-sizing: border-box; }
+.payment-form .payment-actions button { margin: 0; }
+.payment-form button:disabled { opacity: 0.5; cursor: not-allowed; }
