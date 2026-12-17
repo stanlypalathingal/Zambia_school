@@ -25,7 +25,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 `update` first backs up the database and the old program to `C:\school_erp\update_backups`. Students,
 fees, photos, users and passwords are not touched. Program files that were changed by hand on the
 computer are replaced (copies stay in the backup). If the new version does not start, the old one is
-put back.
+put back. When everything is up to date and the ERP is running, the window closes by itself; after an
+error it stays open.
 
 The repository is private, so the computer must be signed in to a GitHub account that can open it.
 Git opens a sign-in window the first time.

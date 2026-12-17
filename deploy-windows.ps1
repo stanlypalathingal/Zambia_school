@@ -15,6 +15,7 @@
    .\deploy-windows.ps1 update          make this computer the same as GitHub: backs up the
                                         database, gets the newest code, updates the database
                                         if needed and restarts   <-- use after every push
+                                        The window closes by itself when all is well.
    .\deploy-windows.ps1 migrate         apply database structure changes only
 
  New computer: copy only this file to it and run  .\deploy-windows.ps1
@@ -200,6 +201,22 @@ function Watch-Logs {
     }
     Start-Sleep -Seconds 2
   }
+}
+
+# After a successful update: closes this PowerShell window. It stays open when something is
+# not right, so that the message can be read. The ERP keeps running.
+function Close-Window {
+  $same = "$(Invoke-Git rev-parse HEAD)" -eq "$(Invoke-Git rev-parse "origin/$Branch")" -and
+    @(Invoke-Git status --porcelain --untracked-files=no).Count -eq 0
+  if (-not $same) { Warn 'This computer is not completely the same as GitHub. Run the update again.'; return }
+  if (-not ((Test-Backend) -and (Test-Frontend))) { Warn 'The ERP does not answer. Run:  .\deploy-windows.ps1 restart'; return }
+  if ("$(Get-Page "http://127.0.0.1:$BackendPort/admin-auth/status")" -match '"configured":\s*false') { return }
+
+  Write-Host ''
+  Ok 'This computer has the latest version. This window closes in 5 seconds.'
+  Start-Sleep -Seconds 5
+  # Only a normal PowerShell window; never close an editor such as ISE or VS Code.
+  if ($Host.Name -eq 'ConsoleHost') { [Environment]::Exit(0) }
 }
 
 # ---------------------------------------------------------------- database
@@ -1243,7 +1260,7 @@ try {
       Install-App
       Start-Process explorer.exe -ArgumentList "`"$(Join-Path (Split-Path -Parent $Root) 'Start_School_ERP.vbs')`""
     }
-    'update'  { Need-Installed; Update-App; Finish }
+    'update'  { Need-Installed; Update-App; Finish; Close-Window }
     'start'   {
       Need-Installed
       if ((Test-Backend) -and (Test-Frontend)) { Ok 'Already running' }
